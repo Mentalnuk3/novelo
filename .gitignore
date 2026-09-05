@@ -1,0 +1,24 @@
+# Case data. NEVER commit this: it holds real investigations on real people.
+cases/
+*.db
+*.db-wal
+*.db-shm
+
+# API keys and sessions
+.novelo-env
+.env
+creds.m
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+venv-*/
+.venv/
+
+# Tool output
+*.log
+worker.pid
+
+# Cloned by install.sh, not ours to track
+whatsmyname/

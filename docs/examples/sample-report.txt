@@ -1,0 +1,90 @@
+====================================================================
+INVESTIGATION REPORT  c-20260905-13e0
+====================================================================
+
+Label       : sample case
+Opened      : 05/09/2026 17:35 UTC
+Depth       : 2
+Leads       : 7  (5 discovered by the engine)
+Collections : 1  (0 with errors)
+
+--------------------------------------------------------------------
+CROSS-REFERENCES
+Two leads from the case in one query. A lead alone gives noise;
+the pairing is what points at a person. Empty is informative too.
+
+  [Username + Username]
+    "builderman" "builderman1"
+    google: https://www.google.com/search?q=%22builderman%22%20%22builderman1%22
+    yandex: https://yandex.com/search/?text=%22builderman%22%20%22builderman1%22
+  [Username + Roblox]
+    "builderman" "156"
+    google: https://www.google.com/search?q=%22builderman%22%20%22156%22
+    yandex: https://yandex.com/search/?text=%22builderman%22%20%22156%22
+  [Username + VIN]
+    "builderman" "1HGCM82633A004352"
+    google: https://www.google.com/search?q=%22builderman%22%20%221HGCM82633A004352%22
+    yandex: https://yandex.com/search/?text=%22builderman%22%20%221HGCM82633A004352%22
+  [Username + Roblox]
+    "builderman1" "156"
+    google: https://www.google.com/search?q=%22builderman1%22%20%22156%22
+    yandex: https://yandex.com/search/?text=%22builderman1%22%20%22156%22
+  [Username + VIN]
+    "builderman1" "1HGCM82633A004352"
+    google: https://www.google.com/search?q=%22builderman1%22%20%221HGCM82633A004352%22
+    yandex: https://yandex.com/search/?text=%22builderman1%22%20%221HGCM82633A004352%22
+  [Roblox + VIN]
+    "156" "1HGCM82633A004352"
+    google: https://www.google.com/search?q=%22156%22%20%221HGCM82633A004352%22
+    yandex: https://yandex.com/search/?text=%22156%22%20%221HGCM82633A004352%22
+
+--------------------------------------------------------------------
+STARTING POINT
+  [Username] builderman
+  [VIN] 1HGCM82633A004352
+
+--------------------------------------------------------------------
+DISCOVERED BY THE ENGINE (5)
+Nothing below was typed by the investigator.
+
+  [Roblox] 156
+      from: roblox_profile   depth: 1   weight: 90
+  [Vehicle] HONDA|Accord|2003
+      from: nhtsa_vin   depth: 1   weight: 90
+  [Username] builderman1
+      from: roblox_history   depth: 2   weight: 90
+  [URL] https://soundcloud.com/builderman
+      from: sherlock   depth: 2   weight: 45   [NOTED ONLY, not chased]
+  [URL] https://kick.com/builderman
+      from: sherlock   depth: 2   weight: 45   [NOTED ONLY, not chased]
+
+--------------------------------------------------------------------
+NOT CHASED (2)
+Low weight leads at depth 2 or deeper. They entered the map,
+they spent no query. This is what holds the queue together when
+the depth goes up. To chase one, open a new case with it.
+
+  [URL] https://soundcloud.com/builderman   weight 45   from sherlock
+  [URL] https://kick.com/builderman   weight 45   from sherlock
+
+--------------------------------------------------------------------
+QUERIES TO RUN BY HAND
+  username_dorks:
+    "builderman"
+    "builderman" (site:pastebin.com OR site:ghostbin.com OR site:justpaste.it)
+    "builderman" (site:reddit.com OR site:x.com OR site:bsky.app)
+    "builderman" ("gmail.com" OR "hotmail.com" OR "outlook.com")
+    "builderman" (discord OR telegram OR whatsapp)
+    "builderman" (site:github.com OR site:gitlab.com)
+
+--------------------------------------------------------------------
+CHAIN OF CUSTODY
+
+  05/09/2026 17:35 UTC  username_dorks
+      file: raw\username_dorks__builderman__20260905T173509Z.txt
+      sha256 : cfc0189d6b50a326e4f215b4757203bedb88f37000864f26adbec999bd9f51b0
+
+====================================================================
+Gerado em 05/09/2026 17:35 UTC
+This report is derived. The source of truth is the case raw/ folder.
+====================================================================
