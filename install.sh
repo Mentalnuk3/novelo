@@ -20,6 +20,20 @@ VENV_GHUNT="$ROOT/venv-ghunt"
 # update.
 GHUNT_SHA=5ee893929c51c7a8a665b199bbae04ce85a662b4
 
+# Everything else this script fetches is pinned too, for the same reason the
+# SHA above exists: an unpinned dependency is a change you did not make,
+# arriving on a machine you reach from the road.
+#
+# These are the versions the engine was verified against. Bumping one is a
+# deliberate act: change the line, run ./run-tests.sh, and add a fixture if
+# the tool's output shape moved.
+SUBFINDER_VER=v2.16.0
+AMASS_VER=v4.2.0
+PHONEINFOGA_VER=v2.11.0
+# sha256 of phoneinfoga_Linux_x86_64.tar.gz, from the release's own
+# phoneinfoga_checksums.txt
+PHONEINFOGA_SHA=6173dfc4ec009a6fe688068bac5a250646f5a8f56409098f5edcc7e404b12a52
+
 say() { printf '\n\033[1m== %s\033[0m\n' "$1"; }
 
 say "1. SYSTEM PACKAGES"
@@ -43,29 +57,70 @@ say "3. OSINT TOOLS"
 # theHarvester is deliberately absent. The PyPI package under that name is an
 # abandoned 2011 stub, and the real project needs Python 3.14, which Debian 13
 # does not ship. Its ground is covered by crt.sh, subfinder and amass.
-"$VENV/bin/pip" install --quiet sherlock-project maigret holehe instaloader
-echo "  sherlock, maigret, holehe, instaloader"
+"$VENV/bin/pip" install --quiet -r "$ROOT/requirements.txt"
+echo "  from requirements.txt (pinned): sherlock, maigret, holehe, instaloader"
 
 say "4. WHATSMYNAME LIST"
+# Deliberately NOT pinned, unlike everything else this script fetches.
+#
+# It is a community list of sites and their account-check URLs, and its whole
+# value is being current: a pinned copy goes stale and starts reporting that
+# accounts do not exist on sites whose URL simply moved. That failure is
+# invisible, which is the kind this engine is built to avoid.
+#
+# The trade is real and worth stating: this is unreviewed third-party DATA,
+# refreshed on every install. It is data and not code (the engine reads the
+# JSON, never executes it), and a poisoned entry costs a wrong lookup rather
+# than a shell. If that stops being acceptable, pin it and accept the staleness.
 if [ ! -d "$ROOT/whatsmyname" ]; then
     git clone -q --depth 1 https://github.com/WebBreacher/WhatsMyName.git "$ROOT/whatsmyname"
 fi
 echo "  community list cloned"
 
 say "5. PHONEINFOGA"
+# Downloaded from a pinned release and checked against a known sha256,
+# instead of piping a script off a moving branch straight into bash.
+#
+# `curl .../master/support/scripts/install | bash` hands whoever can write to
+# that branch, or to anything between here and it, a root shell on this box.
+# It is the only step in the whole install that executed unreviewed remote
+# code, and this project exists to be trusted about provenance.
 if ! command -v phoneinfoga >/dev/null 2>&1; then
-    curl -sSL https://raw.githubusercontent.com/sundowndev/phoneinfoga/master/support/scripts/install \
-        | bash 2>/dev/null || echo "  warning: installer failed, install it by hand"
-    [ -f ./phoneinfoga ] && sudo mv phoneinfoga /usr/local/bin/ || true
+    TARBALL="phoneinfoga_Linux_x86_64.tar.gz"
+    TMP="$(mktemp -d)"
+    URL="https://github.com/sundowndev/phoneinfoga/releases/download/${PHONEINFOGA_VER}/${TARBALL}"
+    if curl -sSL --fail -o "$TMP/$TARBALL" "$URL"; then
+        GOT="$(sha256sum "$TMP/$TARBALL" | cut -d' ' -f1)"
+        if [ "$GOT" = "$PHONEINFOGA_SHA" ]; then
+            tar -xzf "$TMP/$TARBALL" -C "$TMP" phoneinfoga
+            sudo install -m 755 "$TMP/phoneinfoga" /usr/local/bin/phoneinfoga
+            echo "  ${PHONEINFOGA_VER}, sha256 verified"
+        else
+            echo "  CHECKSUM MISMATCH, refusing to install"
+            echo "    expected $PHONEINFOGA_SHA"
+            echo "    got      $GOT"
+            echo "  Either the pin is stale or the download was tampered with."
+            echo "  Do not 'fix' this by updating the hash without checking why."
+        fi
+    else
+        echo "  download failed; the phone sources will be skipped"
+    fi
+    rm -rf "$TMP"
 fi
 command -v phoneinfoga >/dev/null 2>&1 && echo "  ok" || echo "  MISSING"
 
 say "6. SUBFINDER AND AMASS"
 # Go binaries: no dependency conflict with the Python venv.
+#
+# Pinned, not @latest and not @master. `go install ...@master` installs
+# whatever was pushed to that branch in the last five minutes, unreviewed,
+# onto the machine that runs your cases.
 export PATH="$PATH:$HOME/go/bin"
-[ -x "$HOME/go/bin/subfinder" ] || go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest
-[ -x "$HOME/go/bin/amass" ] || go install github.com/owasp-amass/amass/v4/...@master
-echo "  ~/go/bin"
+[ -x "$HOME/go/bin/subfinder" ] || \
+    go install "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@${SUBFINDER_VER}"
+[ -x "$HOME/go/bin/amass" ] || \
+    go install "github.com/owasp-amass/amass/v4/...@${AMASS_VER}"
+echo "  subfinder ${SUBFINDER_VER}, amass ${AMASS_VER} in ~/go/bin"
 
 say "7. GHUNT (SEPARATE VENV)"
 # Its own venv on purpose. GHunt pins httpx, rich, protobuf and a dozen more

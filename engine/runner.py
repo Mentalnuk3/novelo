@@ -15,8 +15,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import shlex
 import shutil
+import signal
 import subprocess
 import time
 import urllib.error
@@ -30,6 +32,14 @@ from seeds import Seed
 from sources import CLI, DORKS, HTTP, Source
 
 TIMEOUT_CLI = 600      # sherlock and maigret take minutes
+TIMEOUT_KILL = 10      # grace between SIGTERM and SIGKILL for a process group
+
+# Ceiling on anything we read into memory from a tool or an endpoint. Without
+# it a single pathological response (an 80 MB JSON, a tool that loops printing)
+# becomes 80 MB of RSS per worker and an 80 MB file on disk, for a payload that
+# gets truncated to 200k before storage anyway. Hitting the cap is recorded on
+# the Result rather than passing silently.
+MAX_PAYLOAD = 8 * 1024 * 1024
 
 # Where the tools actually live. The engine CANNOT depend on the caller's
 # PATH: this whole project exists so you can start a case from a phone, close
@@ -182,6 +192,15 @@ class Result:
     # instead of running it against every remaining seed to collect the same
     # empty answer.
     auth_lost: bool = False
+    # What the sha256 actually covers. A hash is only evidence when the reader
+    # knows what was hashed:
+    #   wire      - the exact bytes the network or the tool produced
+    #   generated - built locally by this engine, never transmitted (dorks)
+    #   filtered  - deliberately rewritten before storage (DPPA guard), so the
+    #               stored bytes are NOT what the endpoint returned
+    # Without this field the report claims wire provenance for all three.
+    provenance: str = "wire"
+    truncated: bool = False         # payload hit MAX_PAYLOAD and was cut
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -191,16 +210,38 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _write_raw(case_dir: Path, source: str, seed: Seed, blob: str) -> tuple[str, str]:
-    """Write the raw output and return (relative path, sha256)."""
+def _write_raw(case_dir: Path, source: str, seed: Seed,
+               payload: bytes, provenance: str = "wire") -> tuple[str, str]:
+    """
+    Write the raw payload and return (relative path, sha256 of those bytes).
+
+    Takes bytes, not str, and that is the whole point. The previous version
+    took an already-decoded string, re-encoded it with errors="replace" and
+    hashed the result: any byte sequence that is not valid UTF-8 became U+FFFD
+    BEFORE hashing, so the digest described a rewrite of the response rather
+    than the response. A hash that does not match what the endpoint sent is
+    worthless the moment someone disputes the capture.
+
+    The digest also goes in the filename. The timestamp has one-second
+    resolution, so re-running the same source against the same seed inside the
+    same second used to overwrite the earlier capture while the old row in the
+    database kept pointing at the path with its own, now wrong, hash.
+    """
     raw = case_dir / "raw"
     raw.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(payload).hexdigest()
     safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in seed.value)[:60]
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    path = raw / f"{source}__{safe}__{stamp}.txt"
-    data = blob.encode("utf-8", "replace")
-    path.write_bytes(data)
-    return str(path.relative_to(case_dir)), hashlib.sha256(data).hexdigest()
+    path = raw / f"{source}__{safe}__{stamp}__{digest[:8]}.bin"
+
+    # fsync: without it the directory entry can reach the disk before the
+    # contents do. A power cut then leaves a zero-byte file whose hash is
+    # already recorded in the database, which looks like tampering.
+    with open(path, "wb") as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+    return str(path.relative_to(case_dir)), digest
 
 
 # ============================================================== execution
@@ -215,18 +256,18 @@ def _resolve(prog: str) -> str | None:
     return shutil.which(prog)
 
 
-def _run_cli(src: Source, seed: Seed, case_dir: Path) -> tuple[str, str | None]:
+def _run_cli(src: Source, seed: Seed, case_dir: Path) -> tuple[bytes, str | None]:
     """No shell. The seed value is never interpreted by a shell."""
     outdir = str(case_dir / "tools")
     (case_dir / "tools").mkdir(parents=True, exist_ok=True)
     argv = [tok.replace("{value}", seed.value).replace("{outdir}", outdir)
             for tok in shlex.split(src.command or "")]
     if not argv:
-        return "", "empty command"
+        return b"", "empty command"
 
     path = _resolve(argv[0])
     if path is None:
-        return "", (f"tool missing: {argv[0]} "
+        return b"", (f"tool missing: {argv[0]} "
                     f"(looked in {DIR_VENV_BIN} and on PATH)")
     argv[0] = path
     # A script belonging to the engine, referenced without a path: make it
@@ -236,18 +277,56 @@ def _run_cli(src: Source, seed: Seed, case_dir: Path) -> tuple[str, str | None]:
         if tok.endswith(".py") and "/" not in tok and (DIR_ENGINE / tok).is_file():
             argv[i] = str(DIR_ENGINE / tok)
 
+    limit = getattr(src, "timeout", None) or TIMEOUT_CLI
+
+    # start_new_session puts the tool in its own process group so the timeout
+    # can kill the whole tree. subprocess.run(timeout=...) only kills the
+    # process it spawned: amass and subfinder fan out into children that
+    # survive, keep hammering upstream APIs and keep holding CPU. After a few
+    # timeouts the box is saturated by orphans nothing is waiting on.
     try:
-        p = subprocess.run(argv, capture_output=True, text=True,
-                           timeout=TIMEOUT_CLI, shell=False, cwd=str(DIR_ENGINE))
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             shell=False, cwd=str(DIR_ENGINE),
+                             start_new_session=True)
     except FileNotFoundError:
-        return "", f"tool not executable: {argv[0]}"
+        return b"", f"tool not executable: {argv[0]}"
+
+    killed = False
+    try:
+        out_b, err_b = p.communicate(timeout=limit)
     except subprocess.TimeoutExpired:
-        return "", f"exceeded {TIMEOUT_CLI}s"
-    out = (p.stdout or "") + (("\n--- stderr ---\n" + p.stderr) if p.stderr else "")
-    return out, None if p.returncode == 0 or out.strip() else f"empty output (rc={p.returncode})"
+        killed = True
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+            out_b, err_b = p.communicate(timeout=TIMEOUT_KILL)
+        except (subprocess.TimeoutExpired, ProcessLookupError, PermissionError):
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            try:
+                out_b, err_b = p.communicate(timeout=TIMEOUT_KILL)
+            except subprocess.TimeoutExpired:
+                out_b, err_b = b"", b""
+
+    payload = (out_b or b"")
+    if err_b:
+        payload += b"\n--- stderr ---\n" + err_b
+    if len(payload) > MAX_PAYLOAD:
+        payload = payload[:MAX_PAYLOAD] + b"\n--- truncated by engine ---\n"
+
+    if killed:
+        return payload, f"exceeded {limit}s (process group killed)"
+    rc = p.returncode
+    return payload, (None if rc == 0 or payload.strip()
+                     else f"empty output (rc={rc})")
 
 
-def _run_http(src: Source, seed: Seed, env: dict) -> tuple[str, object | None, str | None]:
+def _run_http(src: Source, seed: Seed, env: dict
+              ) -> tuple[bytes, object | None, str | None, str | None]:
+    """Return (wire bytes, parsed, error, note). `error` means the call
+    failed; `note` is a non-fatal annotation (truncation, TLS downgrade) that
+    must NOT be mistaken for failure by the caller."""
     url = src.url or ""
     if "{p0}" in url:
         # A compound value: "honda|accord|2003" becomes separate parameters.
@@ -264,7 +343,7 @@ def _run_http(src: Source, seed: Seed, env: dict) -> tuple[str, object | None, s
     if src.needs_key:
         key = env.get(src.needs_key)
         if not key:
-            return "", None, f"missing environment variable {src.needs_key}"
+            return b"", None, f"missing environment variable {src.needs_key}", None
         # The key ALWAYS goes in a header, never in the URL. Steam accepts
         # both, but a query string leaks: it lands in proxy logs, in shell
         # history, in error reports and in anything that records a full URL.
@@ -295,10 +374,25 @@ def _run_http(src: Source, seed: Seed, env: dict) -> tuple[str, object | None, s
     # is lost quietly, which is worse than taking longer. Roblox returns 429
     # readily once the chain fires several queries in a row.
     backoff = [2, 5, 12]
+    note = ""
     for attempt in range(len(backoff) + 1):
         try:
             with urllib.request.urlopen(req, timeout=TIMEOUT_HTTP) as r:
-                blob = r.read().decode("utf-8", "replace")
+                # Read with a ceiling instead of r.read(). An unbounded read
+                # trusts the far end about how much memory this worker spends.
+                wire = r.read(MAX_PAYLOAD + 1)
+                if len(wire) > MAX_PAYLOAD:
+                    wire = wire[:MAX_PAYLOAD]
+                    note = "truncated at MAX_PAYLOAD"
+
+                # urlopen follows up to 10 redirects on its own. A 302 from
+                # https to http downgrades the transport silently, which for a
+                # tool that stamps evidence with a hash is a fact the report
+                # has to carry rather than swallow.
+                final = r.geturl()
+                if url.startswith("https://") and not final.startswith("https://"):
+                    note = (note + "; " if note else "") + \
+                           f"TLS DOWNGRADE on redirect to {final}"
             break
         except urllib.error.HTTPError as e:
             if e.code in (429, 503) and attempt < len(backoff):
@@ -307,18 +401,23 @@ def _run_http(src: Source, seed: Seed, env: dict) -> tuple[str, object | None, s
                     wait = min(int(wait), 60)
                 except (TypeError, ValueError):
                     wait = backoff[attempt]
-                time.sleep(wait)
+                # Jitter. A fixed ladder puts every worker that tripped the
+                # same rate limit back on the wire in the same instant, which
+                # is how one 429 becomes a stampede of them.
+                time.sleep(wait * (0.5 + random.random()))
                 continue
-            return "", None, (f"HTTP {e.code}" +
-                              (" (rate limited, gave up after "
-                               f"{len(backoff)} retries)" if e.code == 429 else ""))
+            return b"", None, (f"HTTP {e.code}" +
+                               (" (rate limited, gave up after "
+                                f"{len(backoff)} retries)" if e.code == 429 else "")), None
         except Exception as e:  # network, TLS, DNS
-            return "", None, f"{type(e).__name__}: {e}"
+            return b"", None, f"{type(e).__name__}: {e}", None
 
+    # Decode only to parse. The bytes above are what gets hashed and stored.
+    text = wire.decode("utf-8", "replace")
     try:
-        return blob, json.loads(blob), None
+        return wire, json.loads(text), None, (note or None)
     except json.JSONDecodeError:
-        return blob, None, None
+        return wire, None, None, (note or None)
 
 
 # Search engines. They are not interchangeable, and that is exactly why the
@@ -373,22 +472,31 @@ def run(src: Source, seed: Seed, case_dir: Path, env: dict) -> Result:
     # ------------------------------------------------------------- dorks
     if src.kind == DORKS:
         packs = _run_dorks(src, seed)
-        blob = json.dumps(packs, ensure_ascii=False, indent=2)
-        rel, digest = _write_raw(case_dir, src.name, seed, blob)
+        text = json.dumps(packs, ensure_ascii=False, indent=2)
+        # "generated": built here, never crossed a network. The hash proves
+        # the file was not edited afterwards; it says nothing about any
+        # endpoint, and the report must not imply that it does.
+        rel, digest = _write_raw(case_dir, src.name, seed,
+                                 text.encode("utf-8"), "generated")
         return Result(status="manual", finished_at=_now(), raw_path=rel,
-                      sha256=digest, data=packs, **base)
+                      sha256=digest, data=packs,
+                      provenance="generated", **base)
 
     # --------------------------------------------------------------- cli
     if src.kind == CLI:
-        blob, err = _run_cli(src, seed, case_dir)
-        if err and not blob:
+        wire, err = _run_cli(src, seed, case_dir)
+        if err and not wire:
             return Result(status="error", finished_at=_now(), error=err, **base)
-        rel, digest = _write_raw(case_dir, src.name, seed, blob)
+        rel, digest = _write_raw(case_dir, src.name, seed, wire, "wire")
+        # Decode only to inspect. `wire` stays the thing that was hashed.
+        blob = wire.decode("utf-8", "replace")
+        truncated = b"--- truncated by engine ---" in wire
         if _auth_lost(src.name, blob + (err or "")):
             return Result(status="error", finished_at=_now(),
                           raw_path=rel, sha256=digest, auth_lost=True,
                           error="the tool's session or login died; this answer "
-                                "does not count as 'found nothing'", **base)
+                                "does not count as 'found nothing'",
+                          truncated=truncated, **base)
 
         state = "ok" if blob.strip() else "empty"
         # Semantic emptiness applies to CLI too, not only to HTTP. A tool that
@@ -406,11 +514,11 @@ def run(src: Source, seed: Seed, case_dir: Path, env: dict) -> Result:
 
         return Result(status=state,
                       finished_at=_now(), raw_path=rel, sha256=digest,
-                      data=blob, error=err, **base)
+                      data=blob, error=err, truncated=truncated, **base)
 
     # -------------------------------------------------------------- http
     if src.kind == HTTP:
-        blob, parsed, err = _run_http(src, seed, env)
+        blob, parsed, err, http_note = _run_http(src, seed, env)
         if err:
             code = None
             if err.startswith("HTTP "):
@@ -436,14 +544,22 @@ def run(src: Source, seed: Seed, case_dir: Path, env: dict) -> Result:
             return Result(status="error", finished_at=_now(), error=err, **base)
 
         dropped = None
-        # DPPA GUARD: filter BEFORE writing, never after
+        provenance = "wire"
+        # DPPA GUARD: filter BEFORE writing, never after.
+        # This deliberately replaces the payload, so what lands on disk is NOT
+        # what the endpoint returned. That is the correct behaviour (the
+        # protected fields must never be stored) but it means the hash covers
+        # a redaction, and the report has to say so instead of implying the
+        # bytes came off the wire intact.
         if src.name == "plate_to_vin" and isinstance(parsed, dict):
             parsed, dropped = dppa_filter(parsed)
-            blob = json.dumps(parsed, ensure_ascii=False, indent=2)
+            blob = json.dumps(parsed, ensure_ascii=False, indent=2).encode("utf-8")
+            provenance = "filtered"
 
-        rel, digest = _write_raw(case_dir, src.name, seed, blob)
+        rel, digest = _write_raw(case_dir, src.name, seed, blob, provenance)
 
-        state = "ok" if blob.strip() else "empty"
+        text = blob.decode("utf-8", "replace")
+        state = "ok" if text.strip() else "empty"
         check = EMPTY.get(src.name)
         if state == "ok" and check is not None:
             try:
@@ -452,10 +568,15 @@ def run(src: Source, seed: Seed, case_dir: Path, env: dict) -> Result:
             except Exception:
                 pass          # shape changed: do not invent emptiness
 
+        if http_note:
+            base["note"] = (base.get("note", "") + f" [{http_note}]").strip()
+
         return Result(status=state,
                       finished_at=_now(), raw_path=rel, sha256=digest,
-                      data=parsed if parsed is not None else blob,
-                      dppa_dropped=dropped, **base)
+                      data=parsed if parsed is not None else text,
+                      dppa_dropped=dropped, provenance=provenance,
+                      truncated=bool(http_note and "truncated" in http_note),
+                      **base)
 
     return Result(status="skipped", finished_at=_now(),
                   error=f"unknown source kind: {src.kind}", **base)

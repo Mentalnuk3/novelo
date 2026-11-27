@@ -1,0 +1,23 @@
+# Rotation for the per-case worker logs.
+#
+#   sudo cp ops/logrotate-novelo /etc/logrotate.d/novelo
+#
+# cli.py writes each worker's output to <case>/worker.log and nothing ever
+# truncates it. A long case against a wide domain produces tens of megabytes,
+# and the cases directory only grows: nothing in the engine deletes a case,
+# because deleting evidence is not its job.
+#
+# copytruncate, not create: the worker holds the file open for the whole run
+# and would keep writing to the old inode after a rename, so the rotated copy
+# would grow and the new file would stay empty.
+
+/home/bruno/osint/cases/*/worker.log {
+    size 20M
+    rotate 5
+    compress
+    delaycompress
+    copytruncate
+    missingok
+    notifempty
+    su bruno bruno
+}

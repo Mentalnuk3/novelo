@@ -1,0 +1,71 @@
+# Transient unit for a detached case worker.
+#
+#   systemctl start novelo-worker@c-20260905-9d1b
+#
+# cli.py launches workers under setsid, which is enough to survive a dropped
+# SSH session and is all the engine needs on a laptop. This unit is for the
+# box that runs cases unattended: it adds a confinement boundary, a memory
+# ceiling, and a log that systemd rotates instead of a file that grows until
+# the disk fills.
+#
+# Install:
+#   sudo cp ops/novelo-worker@.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#
+# Edit User, Group and the paths below to match the install. They are not
+# guessed at runtime on purpose: a unit that resolves paths from the
+# environment is a unit that behaves differently from the shell you tested in.
+
+[Unit]
+Description=Novelo OSINT case worker (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bruno
+Group=bruno
+
+WorkingDirectory=/home/bruno/osint/engine
+Environment=PYTHONUNBUFFERED=1
+# HOME must be set explicitly. GHunt reads its session from
+# $HOME/.malfrats/ghunt/creds.m, and a detached process started without HOME
+# silently looks in the wrong place and reports "no credential" for a source
+# that is perfectly well configured.
+Environment=HOME=/home/bruno
+EnvironmentFile=-/home/bruno/.novelo-env
+
+ExecStart=/home/bruno/osint/venv/bin/python3 /home/bruno/osint/engine/worker.py %i
+
+# Confinement. This process runs third-party OSINT tools against attacker-
+# chosen input: a crafted profile name, a hostile PDF handed to exiftool.
+# Treat it as something that may be turned against the host.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/bruno/osint/cases
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+LockPersonality=yes
+
+# A runaway tool must not take the box with it. maigret on a wide list and
+# amass on a large domain are both capable of eating all available memory.
+MemoryMax=1G
+TasksMax=256
+
+# A case either finishes or it does not; restarting it from the top would
+# re-run every source that already succeeded and burn the rate limits again.
+# The queue is resumable by design: `ot resume <id>` is the correct recovery,
+# and it is a decision for a person.
+Restart=no
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=novelo
+
+[Install]
+WantedBy=multi-user.target

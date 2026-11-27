@@ -66,6 +66,15 @@ class Source:
     value_pattern: str | None = None   # regex the value must match
     key_param: str | None = None       # query parameter name for the value
 
+    # Seconds this source gets before runner kills its process group.
+    # None means the global TIMEOUT_CLI.
+    #
+    # One ceiling for everything is wrong in both directions: whois answers
+    # in under a second and should never hold a worker for ten minutes, while
+    # maigret against a wide list legitimately needs several. Before this a
+    # hung whois cost the same wall clock as a working maigret.
+    timeout: int | None = None
+
 
 REGISTRY: tuple[Source, ...] = (
 
@@ -83,6 +92,7 @@ REGISTRY: tuple[Source, ...] = (
     Source("whatsmyname", "WhatsMyName", (USERNAME,), CLI, HIGH,
            yields=(URL,),
            command="python3 wmn.py {value}",
+           timeout=90,
            note="The community repository is only the JSON list, with no "
                 "executable. wmn.py consumes that list. Worth running next to "
                 "Sherlock because the list is maintained by different people, "
@@ -107,12 +117,14 @@ REGISTRY: tuple[Source, ...] = (
     Source("holehe", "Holehe", (EMAIL,), CLI, HIGH,
            yields=(USERNAME,),
            command="holehe {value} --only-used --no-color",
+           timeout=120,
            note="Tells you which services the address is registered with, "
                 "without alerting the owner."),
 
     Source("ghunt_email", "GHunt: Google account", (EMAIL,), CLI, HIGH,
            yields=(NAME, USERNAME, ADDRESS),
            command="python3 gh.py {value}",
+           timeout=180,
            needs_file="~/.malfrats/ghunt/creds.m",
            extractor_weight=80, verified=True,
            note="Fills the Gmail hole. A public mail provider never becomes a "
@@ -166,6 +178,7 @@ REGISTRY: tuple[Source, ...] = (
     Source("subfinder", "Subfinder", (DOMAIN,), CLI, HIGH,
            yields=(DOMAIN,),
            command="subfinder -d {value} -silent -all",
+           timeout=180,
            note="Fast passive enumeration across dozens of sources. A Go "
                 "binary, so no dependency conflict with the Python venv."),
 
@@ -178,6 +191,7 @@ REGISTRY: tuple[Source, ...] = (
     Source("whois_domain", "whois", (DOMAIN,), CLI, HIGH,
            yields=(NAME, EMAIL),
            command="whois {value}",
+           timeout=45,
            extractor_weight=85,
            note="Registrar, dates and registrant. GDPR redacted the contact on "
                 "most European domains, but company domains and several "
@@ -250,6 +264,7 @@ REGISTRY: tuple[Source, ...] = (
     Source("phoneinfoga", "PhoneInfoga", (PHONE,), CLI, MEDIUM,
            yields=(NAME, URL),
            command="phoneinfoga scan -n {value}",
+           timeout=90,
            note="Carrier and region are reliable. The name, almost never."),
 
     Source("phone_dorks", "Phone: dork pack", (PHONE,), DORKS, MANUAL,
@@ -423,6 +438,7 @@ REGISTRY: tuple[Source, ...] = (
     Source("exif_meta", "File metadata (ExifTool)", (URL,), CLI, HIGH,
            yields=(NAME, ADDRESS),
            command="python3 meta.py {value}",
+           timeout=60,
            extractor_weight=85,
            value_pattern=r"(?i)^https?://\S+\.(pdf|docx?|xlsx?|pptx?|rtf|"
                          r"jpe?g|tiff?|heic|mp4|mov)(\?\S*)?$",

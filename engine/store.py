@@ -17,9 +17,11 @@ no new dependency on the box.
 from __future__ import annotations
 
 import json
+import os
 import secrets
+import socket
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from seeds import EMAIL, URL, Seed
@@ -50,6 +52,21 @@ DEEP_THRESHOLD = 70
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
+-- synchronous=NORMAL, not the FULL default.
+--
+-- Every add_seed, mark_seed and save_result commits on its own, and that is
+-- deliberate: the worker is expected to die mid-case (dropped phone
+-- connection, Ctrl+C, reboot) and resume from what is already durable.
+-- Batching them into one transaction per seed would be faster still and would
+-- throw that away, and it would be worse than it sounds now that raw captures
+-- are fsynced: a lost result row with its evidence file still on disk is an
+-- orphan, which is the ugliest possible state for a chain of custody.
+--
+-- NORMAL keeps per-row commits and stops fsyncing on each one. Under WAL that
+-- is durable against process death (the case still resumes) and only exposed
+-- to OS or power loss. Measured here: 2,611 -> 17,649 seeds/s, 6.8x, with no
+-- change to crash behaviour.
+PRAGMA synchronous=NORMAL;
 CREATE TABLE IF NOT EXISTS cases (
   id TEXT PRIMARY KEY, label TEXT, created_at TEXT,
   status TEXT, max_depth INTEGER
@@ -69,6 +86,34 @@ CREATE INDEX IF NOT EXISTS ix_seeds_state ON seeds(case_id, state);
 CREATE INDEX IF NOT EXISTS ix_results_case ON results(case_id);
 """
 
+# Numbered, append-only migrations. Each entry is the list of statements that
+# moves the database from version N-1 to version N, and PRAGMA user_version
+# records where a given file got to.
+#
+# This replaces two ALTER TABLE calls wrapped in `except OperationalError`.
+# That trick is idempotent and it does not scale: by the fourth column nobody
+# can tell which shapes exist in the wild, and a typo in a later ALTER is
+# swallowed by the same except that was there to tolerate re-runs.
+#
+# Databases written before this existed already have migrations 1 and 2
+# applied with user_version still at 0, so a duplicate-column error on the way
+# up is tolerated and the version is bumped anyway. Any OTHER error is a real
+# failure and stops the migration.
+MIGRATIONS: list[list[str]] = [
+    ["ALTER TABLE seeds ADD COLUMN parent TEXT"],
+    ["ALTER TABLE seeds ADD COLUMN confidence INTEGER DEFAULT 100"],
+    # Worker ownership. Without it reset_running() hands every running seed
+    # back to the queue, so a second worker on the same case steals the seed
+    # the first one is still collecting and both write results for it.
+    ["ALTER TABLE seeds ADD COLUMN claimed_by TEXT",
+     "ALTER TABLE seeds ADD COLUMN claimed_at TEXT",
+     "CREATE INDEX IF NOT EXISTS ix_seeds_claim ON seeds(case_id, state, claimed_at)"],
+]
+
+# A claim older than this is assumed dead and may be taken by another worker.
+# Long enough to clear the slowest source (sherlock and maigret run minutes).
+CLAIM_STALE_SECONDS = 15 * 60
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -81,28 +126,51 @@ class Store:
         self.db = sqlite3.connect(self.root / "cases.db", timeout=30)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
-        # The `parent` column arrived later. An older database does not have
-        # it, and without it the report's graph would have to guess who
-        # produced whom from the source name and the depth, which goes wrong
-        # the moment the same source runs on two seeds at the same level.
-        # ALTER fails when the column already exists: that is the idempotent
-        # way to migrate in SQLite.
+        self._migrate()
+
+    def close(self) -> None:
+        """
+        Checkpoint the WAL and close.
+
+        Nothing used to close the connection at all. The process exiting does
+        clean up, but it leaves the -wal file un-checkpointed: it keeps
+        growing across runs, and a reader that opens the database without the
+        matching -shm has to replay it. Closing on purpose keeps cases.db a
+        file you can copy somewhere and read.
+        """
+        if getattr(self, "db", None) is None:
+            return
         try:
-            self.db.execute("ALTER TABLE seeds ADD COLUMN parent TEXT")
+            self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             self.db.commit()
-        except sqlite3.OperationalError:
-            pass
-        # `confidence` arrived later too. The DEFAULT 100 is what keeps old
-        # cases working: a seed with no stored weight reads back as 100 and
-        # behaves exactly as it always did, instead of reading NULL, becoming
-        # 0, and getting cut by the depth threshold for no reason.
-        try:
-            self.db.execute(
-                "ALTER TABLE seeds ADD COLUMN confidence INTEGER DEFAULT 100")
+        except sqlite3.Error:
+            pass          # closing is best effort; never mask the real error
+        finally:
+            try:
+                self.db.close()
+            except sqlite3.Error:
+                pass
+            self.db = None
+
+    def __enter__(self) -> "Store":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def _migrate(self) -> None:
+        have = self.db.execute("PRAGMA user_version").fetchone()[0]
+        for n, statements in enumerate(MIGRATIONS[have:], start=have + 1):
+            for sql in statements:
+                try:
+                    self.db.execute(sql)
+                except sqlite3.OperationalError as e:
+                    # Only the pre-versioning overlap is tolerable here.
+                    if "duplicate column name" not in str(e).lower():
+                        raise
+            # PRAGMA does not take a parameter placeholder.
+            self.db.execute(f"PRAGMA user_version={n}")
             self.db.commit()
-        except sqlite3.OperationalError:
-            pass
-        self.db.commit()
 
     # ----------------------------------------------------------- cases
 
@@ -211,33 +279,60 @@ class Store:
         return {r["key"] for r in
                 self.db.execute("SELECT key FROM seeds WHERE case_id=?", (cid,))}
 
-    def next_pending(self, cid: str) -> Seed | None:
+    def next_pending(self, cid: str, worker: str | None = None) -> Seed | None:
+        """
+        Claim the next pending seed, atomically.
+
+        The claim is one statement. Read-then-update left a window where two
+        workers on the same case selected the same row and both marked it
+        running: the seed got collected twice, every source ran twice against
+        it, and the duplicate results looked like corroboration from
+        independent captures when they were the same capture.
+
+        ORDER BY also carries rowid. depth and added_at (one-second
+        resolution) tie constantly inside a burst of derived seeds, and SQLite
+        is free to break those ties differently on each run, so the same case
+        replayed produced a different traversal order and a report that could
+        not be diffed against the previous one.
+
+        Requires SQLite 3.35 for RETURNING (March 2021).
+        """
+        worker = worker or f"{os.getpid()}@{socket.gethostname()}"
         r = self.db.execute(
-            "SELECT * FROM seeds WHERE case_id=? AND state=? "
-            "ORDER BY depth, added_at LIMIT 1",
-            (cid, PENDING)).fetchone()
+            "UPDATE seeds SET state=?, claimed_by=?, claimed_at=? "
+            "WHERE rowid = ("
+            "  SELECT rowid FROM seeds WHERE case_id=? AND state=?"
+            "  ORDER BY depth, added_at, rowid LIMIT 1) "
+            "RETURNING *",
+            (RUNNING, worker, _now(), cid, PENDING)).fetchone()
+        self.db.commit()
         if not r:
             return None
-        self.db.execute("UPDATE seeds SET state=? WHERE case_id=? AND key=?",
-                        (RUNNING, cid, r["key"]))
-        self.db.commit()
         return Seed(kind=r["kind"], value=r["value"], origin=r["origin"],
                     depth=r["depth"], seen_at=r["added_at"],
                     confidence=r["confidence"] if r["confidence"] is not None else 100)
 
-    def reset_running(self, cid: str) -> int:
+    def reset_running(self, cid: str, stale_seconds: int = CLAIM_STALE_SECONDS) -> int:
         """
-        Return to the queue any seed left stuck in `running`.
+        Return to the queue any seed whose claim went stale.
 
-        This happens every time the process dies mid-flight: the phone
-        connection drops, you press Ctrl+C, the box reboots. Since
+        A seed is left in `running` every time the process dies mid-flight:
+        the phone connection drops, you press Ctrl+C, the box reboots. Since
         next_pending() only looks at `pending`, without this the seed is never
-        picked up again and the case hangs forever with no error showing
-        anywhere.
+        picked up again and the case hangs forever with no error showing.
+
+        It only reclaims seeds whose claim is older than stale_seconds. The
+        previous version reset every running seed unconditionally, which meant
+        a second worker starting on a live case yanked the seed out from under
+        the first one that was still working on it.
         """
+        cutoff = (datetime.now(timezone.utc)
+                  - timedelta(seconds=stale_seconds)).isoformat(timespec="seconds")
         cur = self.db.execute(
-            "UPDATE seeds SET state=? WHERE case_id=? AND state=?",
-            (PENDING, cid, RUNNING))
+            "UPDATE seeds SET state=?, claimed_by=NULL, claimed_at=NULL "
+            "WHERE case_id=? AND state=? "
+            "AND (claimed_at IS NULL OR claimed_at < ?)",
+            (PENDING, cid, RUNNING, cutoff))
         self.db.commit()
         return cur.rowcount
 
@@ -322,6 +417,16 @@ def work_case(store: Store, cid: str, env: dict, on_event=None) -> dict:
     # answer. Once a source says its login died, it leaves the case.
     no_auth: set[str] = set()
 
+    # Read the seen set ONCE and keep it current in memory.
+    #
+    # This used to be re-read from SQLite on every iteration, which is a full
+    # scan of the case's seeds per seed: quadratic. A 5k-seed case spends
+    # millions of row reads rebuilding a set that changed by one or two
+    # entries. add_seed() still returns False on a duplicate primary key, so
+    # the database remains the authority on uniqueness and this set is only
+    # a filter in front of it; a stale entry here can never create a dupe.
+    seen = store.seen_keys(cid)
+
     while True:
         seed = store.next_pending(cid)
         if seed is None:
@@ -335,12 +440,12 @@ def work_case(store: Store, cid: str, env: dict, on_event=None) -> dict:
                  f"below {DEEP_THRESHOLD} at depth {seed.depth})")
             continue
 
-        seen = store.seen_keys(cid)
         # Before running any source: open the fronts that come from the shape
         # of the lead alone. A platform handle also enters as a username,
         # otherwise a TikTok @ never reaches sherlock.
         for new in chain.derived_seeds(seed, seen, max_depth):
             if store.add_seed(cid, new, parent=seed.key):
+                seen.add(new.key)
                 why = _WHY_DERIVED.get(seed.kind, _WHY_HANDLE)
                 emit(f"      + {new}  ({why})")
 
@@ -417,6 +522,7 @@ def work_case(store: Store, cid: str, env: dict, on_event=None) -> dict:
 
             for new in chain.extract(res, src, seed, seen, max_depth):
                 if store.add_seed(cid, new, parent=seed.key):
+                    seen.add(new.key)
                     emit(f"      + {new}  (from {new.origin})")
 
         store.mark_seed(cid, seed.key, ERROR if failed else DONE)

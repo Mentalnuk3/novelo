@@ -110,6 +110,25 @@ _VIN_RE = re.compile(r"^[A-HJ-NPR-Z0-9]{17}$")   # no I, O or Q, by standard
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _BTAG_RE = re.compile(r"^.{3,12}#\d{4,6}$")
 
+# Document metadata is the main producer of NAME seeds, and the Author and
+# Creator fields are far more often the software that wrote the file than the
+# person who wrote the document. Every one of these used to become a seed and
+# then a dork: a search for "Microsoft Word" attached to the case.
+#
+# Placeholders from redacted whois land here too, for the same reason: the
+# string is present, looks like a value, and names nobody.
+_NAME_JUNK = re.compile(
+    r"(?i)^\s*("
+    r"redacted|redacted for privacy|privacy|private|protected|withheld|"
+    r"n/?a|none|null|unknown|anonymous|no name|not disclosed|"
+    r"user|users|admin|administrator|owner|author|guest|default|"
+    r"microsoft|microsoft word|microsoft office|word|excel|powerpoint|"
+    r"adobe|acrobat|adobe acrobat|indesign|photoshop|illustrator|"
+    r"libreoffice|openoffice|google|google docs|docs|pages|canva|"
+    r"skia|skia/pdf|chromium|chrome|safari|firefox|"
+    r"pdfium|wkhtmltopdf|tcpdf|fpdf|ghostscript|quartz|latex|pdftex"
+    r")\s*$")
+
 
 def validate(kind: str, value: str) -> str | None:
     """Returns an error message, or None if the seed is usable."""
@@ -139,6 +158,16 @@ def validate(kind: str, value: str) -> str | None:
             return "invalid IP address"
         if not ip.is_global:
             return "private or reserved IP address, not a lead"
+    if kind == NAME:
+        if len(value) < 3:
+            return "a person's name needs at least 3 characters"
+        if _NAME_JUNK.match(value):
+            return (f"'{value}' is software or a placeholder, "
+                    f"not a person's name")
+        if not any(c.isalpha() for c in value):
+            return "a person's name needs at least one letter"
+    if kind == ADDRESS and len(value) < 6:
+        return "address too short to be an address"
     return None
 
 

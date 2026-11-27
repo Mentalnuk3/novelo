@@ -64,6 +64,9 @@ def main(cid: str) -> int:
             pid_file.unlink()
         except OSError:
             pass
+        # Checkpoint the WAL and close, so cases.db is a file you can copy
+        # and read on its own instead of one that needs -wal and -shm with it.
+        st.close()
 
 
 if __name__ == "__main__":

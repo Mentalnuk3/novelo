@@ -1,0 +1,21 @@
+# Force LF everywhere.
+#
+# The repository is edited on Windows and runs on Debian. Without this, git
+# checks files out with CRLF and every sync to the VM needs a
+# `sed -i 's/\r$//'` pass first, because a shell script with CRLF fails on
+# Linux with "bad interpreter" and gives no useful clue why.
+#
+# install.sh, run-tests.sh and the engine's shebang scripts are the ones that
+# actually break; the rest is here so the whole tree is consistent and diffs
+# stay clean.
+* text=auto eol=lf
+
+*.sh       text eol=lf
+*.py       text eol=lf
+*.service  text eol=lf
+*.json     text eol=lf
+*.md       text eol=lf
+*.txt      text eol=lf
+
+*.jpg  binary
+*.png  binary

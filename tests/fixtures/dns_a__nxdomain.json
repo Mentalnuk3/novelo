@@ -1,0 +1,1 @@
+{"Status":3,"TC":false,"RD":true,"RA":true,"AD":false,"CD":false,"Question":[{"name":"nope.example-target.net.","type":1}],"Authority":[{"name":"example-target.net.","type":6,"TTL":900,"data":"ns1.example-target.net. hostmaster.example-target.net. 1 900 900 1800 60"}]}

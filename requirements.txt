@@ -1,0 +1,19 @@
+# Pinned to the versions running in the deployment these were verified
+# against, not to whatever is newest.
+#
+# Unpinned installs are how an engine that worked last week stops working
+# today: a tool changes its output shape, the extractor written for the old
+# shape silently returns nothing, and the report says "found nothing" with
+# confidence. That is strictly worse than an error.
+#
+# To update: bump one line, run ./run-tests.sh, and add a fixture if the
+# output shape moved.
+#
+# GHunt is NOT here. It needs its own venv (it pins httpx, rich, protobuf and
+# a dozen more at exact versions that fight with maigret) and install.sh
+# fetches it from a pinned commit.
+
+sherlock-project==0.16.0
+maigret==0.6.5
+holehe==1.61
+instaloader==4.15.3

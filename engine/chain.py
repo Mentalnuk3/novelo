@@ -16,6 +16,7 @@ Four things hold the explosion back:
 from __future__ import annotations
 
 import json
+import os.path
 import re
 import sys
 from urllib.parse import urlparse
@@ -101,6 +102,45 @@ def _useful_email(e: str) -> bool:
     return not any(dom == n or dom.endswith("." + n) for n in NOISE_HOSTS)
 
 
+def _rows(data, *path) -> list:
+    """
+    Walk a nested path and return a LIST, whatever is actually sitting there.
+
+    `(data or {}).get("data", [])` reads as safe and is not: when the key is
+    present and holds null, .get returns None rather than the default, and the
+    loop that follows raises TypeError. Endpoints return null for an empty
+    collection all the time. Same for an element that is null inside an
+    otherwise fine list, which turns the next .get into AttributeError.
+
+    An extractor that raises takes the whole source down and the case records
+    an error where there was a perfectly good "found nothing".
+    """
+    cur = data
+    for key in path:
+        if not isinstance(cur, dict):
+            return []
+        cur = cur.get(key)
+    return [r for r in cur if isinstance(r, dict)] if isinstance(cur, list) else []
+
+
+def _fields(data, *path) -> dict:
+    """Same idea, for a path that should end in a dict."""
+    cur = data
+    for key in path:
+        if not isinstance(cur, dict):
+            return {}
+        cur = cur.get(key)
+    return cur if isinstance(cur, dict) else {}
+
+
+_ASSET_EXT = frozenset((
+    "png", "jpg", "jpeg", "gif", "svg", "webp", "ico", "bmp",
+    "css", "js", "mjs", "map",
+    "woff", "woff2", "ttf", "eot",
+    "mp4", "webm", "mp3", "wav",
+))
+
+
 def _useful_url(u: str) -> bool:
     try:
         host = (urlparse(u).hostname or "").lower()
@@ -110,9 +150,14 @@ def _useful_url(u: str) -> bool:
         return False
     if any(host == n or host.endswith("." + n) for n in NOISE_HOSTS):
         return False
-    # images and static assets are not pivots
-    return u.lower().rsplit(".", 1)[-1] not in (
-        "png", "jpg", "jpeg", "gif", "svg", "css", "js")
+    # Images and static assets are not pivots.
+    #
+    # The extension has to come from the PATH. Splitting the whole URL on the
+    # last dot reads the query string too: "/a.min.js?v=2" gives "js?v=2",
+    # which matches nothing in the list, so every versioned asset slipped
+    # through. "/a.b/c" gave "b/c" for the same reason.
+    ext = os.path.splitext(urlparse(u).path)[1].lower().lstrip(".")
+    return ext not in _ASSET_EXT
 
 
 # ------------------------------------------------ per-source extractors
@@ -124,7 +169,7 @@ def _useful_url(u: str) -> bool:
 def _x_roblox_profile(data, parent: Seed) -> list[tuple[str, str]]:
     # {"data":[{"id":123,"name":"x","displayName":"y"}]}
     out = []
-    for u in (data or {}).get("data", []) if isinstance(data, dict) else []:
+    for u in _rows(data, "data"):
         if u.get("id"):
             out.append((ROBLOX, str(u["id"])))     # the id is stable, seed it
         if u.get("name"):
@@ -138,7 +183,7 @@ def _x_roblox_history(data, parent: Seed) -> list[tuple[str, str]]:
     # {"data":[{"name":"OldName"}], "nextPageCursor":null}
     # THE PIVOT: an old name relinks the current account to an earlier report.
     out = []
-    for e in (data or {}).get("data", []) if isinstance(data, dict) else []:
+    for e in _rows(data, "data"):
         if e.get("name"):
             out.append((USERNAME, e["name"]))
     return out
@@ -147,9 +192,7 @@ def _x_roblox_history(data, parent: Seed) -> list[tuple[str, str]]:
 def _x_steam_summary(data, parent: Seed) -> list[tuple[str, str]]:
     # {"response":{"players":[{"personaname":..,"realname":..,"profileurl":..}]}}
     out = []
-    players = ((data or {}).get("response", {}) or {}).get("players", []) \
-        if isinstance(data, dict) else []
-    for p in players:
+    for p in _rows(data, "response", "players"):
         if p.get("personaname"):
             out.append((USERNAME, p["personaname"]))
         if p.get("realname"):
@@ -272,8 +315,8 @@ def _x_dns_a(data, parent: Seed) -> list[tuple[str, str]]:
     that the query actually worked.
     """
     out = []
-    for a in (data or {}).get("Answer") or []:
-        if isinstance(a, dict) and a.get("type") == 1 and a.get("data"):
+    for a in _rows(data, "Answer"):
+        if a.get("type") == 1 and a.get("data"):
             out.append((IP, str(a["data"])))
     return out
 
@@ -365,7 +408,7 @@ def _x_exif(data, parent: Seed) -> list[tuple[str, str]]:
             data = json.loads(data)
         except json.JSONDecodeError:
             return []
-    fields = (data or {}).get("metadata") or {}
+    fields = _fields(data, "metadata")
     out = []
     for k in _EXIF_PERSON:
         v = fields.get(k)
@@ -528,10 +571,13 @@ EXTRACTORS = {
 def _generic(text: str) -> list[tuple[str, str]]:
     """Regex over raw output. Yields less than a known shape, but catches the rest."""
     out: list[tuple[str, str]] = []
-    for e in set(_RE_EMAIL.findall(text)):
+    # sorted(): set iteration order varies with PYTHONHASHSEED, so the same
+    # case replayed produced the same findings in a different order and the
+    # two reports could not be diffed.
+    for e in sorted(set(_RE_EMAIL.findall(text))):
         if _useful_email(e):
             out.append((EMAIL, e))
-    for u in set(_RE_URL.findall(text)):
+    for u in sorted(set(_RE_URL.findall(text))):
         u = u.rstrip(".,;)")
         if _useful_url(u):
             out.append((URL, u))
@@ -734,9 +780,11 @@ def extract(res: Result, src: Source, parent: Seed,
                   in _generic(json.dumps(res.data, ensure_ascii=False))]
 
     new: list[Seed] = []
+    capped = 0
     for kind, value, weight in pairs:
         if len(new) >= MAX_NEW_PER_SOURCE:
-            break
+            capped += 1
+            continue       # count the rest instead of breaking out blind
         try:
             s = Seed.make(kind, value, origin=src.name,
                           depth=parent.depth + 1, confidence=weight)
@@ -746,5 +794,14 @@ def extract(res: Result, src: Source, parent: Seed,
             continue
         seen.add(s.key)
         new.append(s)
+
+    # The cap is right (a Steam friend list holds 300 and the queue would
+    # die), but discarding the remainder without a word is not: the report
+    # then shows 25 leads from a source that produced 300 and nothing says so.
+    # The raw capture still holds all of them, so say how many are in there.
+    if capped:
+        print(f"[{src.name}] {len(new)} leads queued, {capped} more left in "
+              f"the raw capture (MAX_NEW_PER_SOURCE={MAX_NEW_PER_SOURCE}); "
+              f"see {res.raw_path}", file=sys.stderr)
 
     return new
