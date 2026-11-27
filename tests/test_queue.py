@@ -171,9 +171,6 @@ class StaleRecovery(unittest.TestCase):
         self.assertEqual(seed.value, "alfa")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class Closing(unittest.TestCase):
     def test_close_checkpoints_and_is_idempotent(self):
@@ -204,3 +201,68 @@ class Closing(unittest.TestCase):
             cid = s.new_case("ctx", max_depth=1)
             self.assertTrue(cid.startswith("c-"))
         self.assertIsNone(s.db)
+
+
+class ResumeAfterDeath(unittest.TestCase):
+    """
+    The case this engine exists for: the connection drops mid-collection and
+    you come back a minute later.
+
+    A 15-minute staleness window applied here was a regression. Reconnecting
+    inside the window, which is the normal case, left the in-flight seed in
+    `running`, the queue drained around it, and set_case_status(DONE) marked
+    the case finished with a lead that was never collected. Silently.
+    """
+
+    def setUp(self):
+        self.s = _fresh()
+        self.cid = self.s.new_case("resume", max_depth=1)
+        for v in ("alfa", "bravo"):
+            self.s.add_seed(self.cid, Seed.make("username", v))
+
+    def test_a_seed_in_flight_when_the_worker_died_comes_back(self):
+        flying = self.s.next_pending(self.cid, worker="dead-worker")
+        self.assertIsNotNone(flying)
+
+        # reconnect 40 seconds later: well inside any staleness window
+        reclaimed = self.s.reset_running(self.cid, stale_seconds=0)
+        self.assertEqual(reclaimed, 1, "the in-flight seed was not reclaimed")
+
+        drained = []
+        while True:
+            seed = self.s.next_pending(self.cid, worker="new-worker")
+            if seed is None:
+                break
+            drained.append(seed.value)
+            self.s.mark_seed(self.cid, seed.key, store.DONE)
+
+        self.assertIn(flying.value, drained,
+                      "the seed that was in flight never got collected")
+
+    def test_nothing_is_left_running_after_a_full_drain(self):
+        self.s.next_pending(self.cid, worker="dead-worker")
+        self.s.reset_running(self.cid, stale_seconds=0)
+        while True:
+            seed = self.s.next_pending(self.cid, worker="new")
+            if seed is None:
+                break
+            self.s.mark_seed(self.cid, seed.key, store.DONE)
+
+        stuck = self.s.db.execute(
+            "SELECT COUNT(*) FROM seeds WHERE case_id=? AND state=?",
+            (self.cid, store.RUNNING)).fetchone()[0]
+        self.assertEqual(stuck, 0,
+                         "a seed was stranded in running while the case "
+                         "would have been marked done")
+
+    def test_work_case_defaults_to_reclaiming_everything(self):
+        """
+        cli.py will not start a worker while a live pid exists, so any seed
+        still running at this point belongs to a dead one.
+        """
+        import inspect
+        sig = inspect.signature(store.work_case)
+        self.assertEqual(sig.parameters["reclaim_stale"].default, 0)
+
+if __name__ == "__main__":
+    unittest.main()

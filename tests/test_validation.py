@@ -51,9 +51,20 @@ class PersonNames(unittest.TestCase):
                     validate(NAME, value),
                     f"{value!r} was rejected: {validate(NAME, value)}")
 
+    def test_two_letter_names_are_real_names(self):
+        """
+        Wu, Li, Ng, Oh: surnames carried by hundreds of millions of people.
+        A flat three-character floor erased them, which is the kind of
+        rule that looks tidy and deletes a continent.
+        """
+        for value in ("Wu", "Li", "Ng", "Oh", "An", "Jo"):
+            with self.subTest(value=value):
+                self.assertIsNone(validate(NAME, value))
+
     def test_too_short_and_letterless_are_rejected(self):
-        self.assertIsNotNone(validate(NAME, "Jo"))
-        self.assertIsNotNone(validate(NAME, "123 456"))
+        for value in ("a", "12", "--", "N/", " ", "123 456"):
+            with self.subTest(value=value):
+                self.assertIsNotNone(validate(NAME, value))
 
     def test_address_needs_some_substance(self):
         self.assertIsNotNone(validate(ADDRESS, "x"))

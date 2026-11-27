@@ -159,8 +159,13 @@ def validate(kind: str, value: str) -> str | None:
         if not ip.is_global:
             return "private or reserved IP address, not a lead"
     if kind == NAME:
-        if len(value) < 3:
-            return "a person's name needs at least 3 characters"
+        # Two characters is allowed when every one of them is a letter.
+        # "Wu", "Li", "Ng" and "Oh" are real surnames carried by hundreds of
+        # millions of people; a flat three-character floor quietly erased
+        # them. Anything shorter, or two characters that are not both
+        # letters, is noise from a parser.
+        if len(value) < 2 or (len(value) == 2 and not value.isalpha()):
+            return "too short to be a person's name"
         if _NAME_JUNK.match(value):
             return (f"'{value}' is software or a placeholder, "
                     f"not a person's name")

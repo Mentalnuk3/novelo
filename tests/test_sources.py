@@ -67,3 +67,71 @@ class RegistryShape(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MarkerTablesMatchTheRegistry(unittest.TestCase):
+    """
+    runner keys several lookup tables by source name. A name that no longer
+    exists in the registry is dead weight that reads like coverage.
+
+    AUTH_MARKERS carried "psn_profile" long after that source was removed,
+    and the source itself had been written against a binary that does not
+    exist anywhere. Nothing pointed at either fact.
+    """
+
+    def _known(self):
+        return {s.name for s in sources.REGISTRY}
+
+    def test_markers_only_name_real_sources(self):
+        known = self._known()
+        for table in ("AUTH_MARKERS", "EMPTY", "PRIVATE"):
+            d = getattr(runner, table, {})
+            ghosts = sorted(set(d) - known)
+            with self.subTest(table=table):
+                self.assertEqual(
+                    ghosts, [],
+                    f"{table} names sources that are not in the registry: "
+                    + ", ".join(ghosts))
+
+    def test_extractors_only_name_real_sources(self):
+        import chain
+        ghosts = sorted(set(chain.EXTRACTORS) - self._known())
+        self.assertEqual(
+            ghosts, [],
+            "EXTRACTORS names sources that are not in the registry: "
+            + ", ".join(ghosts))
+
+    def test_every_source_that_needs_a_key_declares_one(self):
+        for s in sources.REGISTRY:
+            if s.paid or s.needs_key:
+                with self.subTest(source=s.name):
+                    self.assertTrue(
+                        s.needs_key or s.needs_file,
+                        f"{s.name} is paid or keyed but declares no "
+                        f"credential, so it fails as a network error "
+                        f"instead of reporting a missing key")
+
+
+class DppaGuard(unittest.TestCase):
+    """
+    The filter that keeps US driver-privacy-protected fields off disk used to
+    fire on `if src.name == "plate_to_vin"` inside runner. A second plate or
+    registration lookup added later would have written protected fields with
+    nothing anywhere saying it should not.
+    """
+
+    def test_the_paid_plate_source_declares_the_guard(self):
+        s = sources.BY_NAME["plate_to_vin"]
+        self.assertTrue(s.dppa_guard)
+
+    def test_runner_keys_off_the_property_not_the_name(self):
+        import inspect
+        src = inspect.getsource(runner)
+        self.assertNotIn(
+            'src.name == "plate_to_vin"', src,
+            "the DPPA guard is keyed on a source name again")
+        self.assertIn("dppa_guard", src)
+
+    def test_no_other_source_claims_the_guard_by_accident(self):
+        guarded = [s.name for s in sources.REGISTRY if s.dppa_guard]
+        self.assertEqual(guarded, ["plate_to_vin"])

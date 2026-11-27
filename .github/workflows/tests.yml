@@ -1,0 +1,31 @@
+# Runs the suite on every push and pull request.
+#
+# Without this, "no new source without a fixture" is a convention, and a
+# convention is something the person in a hurry skips. The test that enforces
+# it only enforces anything if something runs it when nobody is watching.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  unittest:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest Python this is expected to run on and the one actually
+        # deployed. The engine targets Debian 13, which ships 3.13.
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      # No install step on purpose: the suite is standard library only, and
+      # that is a property worth protecting. If a test ever needs a package,
+      # this job fails and the choice becomes deliberate.
+      - run: python -m unittest discover -s tests -t tests -v
+      - name: installer parses
+        run: bash -n install.sh

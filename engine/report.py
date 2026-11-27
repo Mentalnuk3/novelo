@@ -452,11 +452,29 @@ def render_html(store, cid: str) -> str:
         a('<h2>Chain of custody</h2>'
           '<p class="sub">Every collection recorded with a UTC timestamp and the '
           'SHA-256 of the raw file. Verify with <span class="mono">sha256sum</span>.</p>'
-          '<table><tr><th>Collected at</th><th>Source</th><th>File</th>'
-          '<th>SHA-256</th></tr>')
+          '<p class="sub"><b>Provenance says what the hash covers, and it is not '
+          'the same for every row.</b> '
+          '<span class="mono">wire</span>: the exact bytes the endpoint or the '
+          'tool produced. '
+          '<span class="mono">wire+stderr</span>: stdout and stderr joined by '
+          'this engine, so the hash covers that join rather than one stream. '
+          '<span class="mono">generated</span>: built here and never '
+          'transmitted, so there is no endpoint to check it against. '
+          '<span class="mono">filtered</span>: rewritten before storage by the '
+          'DPPA guard, so the stored bytes are deliberately NOT what the '
+          'endpoint returned.</p>'
+          '<table><tr><th>Collected at</th><th>Source</th><th>Provenance</th>'
+          '<th>File</th><th>SHA-256</th></tr>')
         for r in linhas:
+            keys = r.keys()
+            prov = (r["provenance"] if "provenance" in keys and r["provenance"]
+                    else "wire")
+            cut = (' <b title="payload hit the size ceiling and was cut">'
+                   '[truncated]</b>'
+                   if "truncated" in keys and r["truncated"] else "")
             a(f'<tr><td class="mono">{_fmt(r["finished_at"])}</td>'
               f'<td>{E(r["source"])}</td>'
+              f'<td class="mono">{E(prov)}{cut}</td>'
               f'<td class="mono">{E(r["raw_path"] or "")}</td>'
               f'<td class="mono">{E(r["sha256"])}</td></tr>')
         a('</table>')
@@ -553,11 +571,40 @@ def render_txt(store, cid: str) -> str:
 
     linhas = [r for r in d["results"] if r["sha256"]]
     if linhas:
-        L += ["-" * 68, "CHAIN OF CUSTODY", ""]
+        try:
+            rec = store.reconcile(cid)
+        except Exception:
+            rec = None
+        if rec and (rec["orphans"] or rec["missing"]):
+            L += ["-" * 68, "CUSTODY DISAGREEMENT", ""]
+            for f in rec["orphans"]:
+                L.append(f"  ORPHAN  capture on disk with no result row: {f}")
+            for f in rec["missing"]:
+                L.append(f"  MISSING row points at a capture that is gone: {f}")
+            L += ["",
+                  "  An orphan usually means the machine lost power between",
+                  "  the capture being written and its row being committed.",
+                  "  The bytes are still there and still hashable; what is",
+                  "  missing is the record saying where they came from.",
+                  ""]
+
+        L += ["-" * 68, "CHAIN OF CUSTODY", "",
+              "  provenance says what the hash covers:",
+              "    wire         bytes the endpoint or tool produced",
+              "    wire+stderr  stdout and stderr joined by this engine",
+              "    generated    built here, never transmitted",
+              "    filtered     rewritten before storage by the DPPA guard",
+              ""]
         for r in linhas:
+            keys = r.keys()
+            prov = (r["provenance"] if "provenance" in keys and r["provenance"]
+                    else "wire")
+            if "truncated" in keys and r["truncated"]:
+                prov += "  [TRUNCATED: payload hit the size ceiling]"
             L += [f"  {_fmt(r['finished_at'])}  {r['source']}",
-                  f"      file: {r['raw_path']}",
-                  f"      sha256 : {r['sha256']}"]
+                  f"      provenance: {prov}",
+                  f"      file  : {r['raw_path']}",
+                  f"      sha256: {r['sha256']}"]
         L.append("")
 
     L += [bar, f"Gerado em {datetime.now(timezone.utc).strftime('%d/%m/%Y %H:%M UTC')}",

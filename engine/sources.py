@@ -66,6 +66,16 @@ class Source:
     value_pattern: str | None = None   # regex the value must match
     key_param: str | None = None       # query parameter name for the value
 
+    # This source returns data covered by the US Driver's Privacy Protection
+    # Act, and its payload must be filtered BEFORE it is written to disk.
+    #
+    # A declared property rather than `if src.name == "plate_to_vin"` buried
+    # in runner. The guard is the legal reason this source may be used at
+    # all; if someone adds a second plate or registration lookup and the
+    # check is a hardcoded name, the new source writes protected fields to
+    # disk and nothing anywhere says it was supposed to.
+    dppa_guard: bool = False
+
     # Seconds this source gets before runner kills its process group.
     # None means the global TIMEOUT_CLI.
     #
@@ -424,6 +434,7 @@ REGISTRY: tuple[Source, ...] = (
            yields=(VIN,),
            url="https://api.platetovin.com/convert",
            needs_key="PLATETOVIN_KEY", paid=True,
+           dppa_guard=True,
            note="The ONLY paid hop in the chain. After it the VIN goes into "
                 "NHTSA for free. An ALLOW-LIST runs on the response: only "
                 "vehicle fields survive, owner fields are dropped on the way "

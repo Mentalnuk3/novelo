@@ -84,16 +84,29 @@ class WriteRaw(unittest.TestCase):
 
     def test_seed_value_cannot_escape_the_raw_directory(self):
         """
-        The filename is built from the seed value, which comes from collected
-        data. A value containing path separators must not write outside raw/.
+        Regression guard, not a fix. The sanitiser already replaced anything
+        outside [A-Za-z0-9-_.] before this work started, so this passed
+        against the old code too.
+
+        It is pinned because the filename is built from a seed value, and a
+        seed value is data collected from somewhere else. Loosening that
+        character class later, to keep the @ in a handle for instance, is a
+        plausible and reasonable-sounding change that reopens it.
         """
-        nasty = Seed.make("username", "a" * 3)
-        object.__setattr__(nasty, "value", "../../etc/passwd")
-        rel, _ = runner._write_raw(self.dir, "src", nasty, b"x")
-        written = (self.dir / rel).resolve()
-        self.assertTrue(
-            str(written).startswith(str((self.dir / "raw").resolve())),
-            f"escaped the raw directory: {written}")
+        base = (self.dir / "raw").resolve()
+        for hostile in ("../../etc/passwd",
+                        "..\..\windows\system32\drivers\etc\hosts",
+                        "/etc/shadow",
+                        "....//....//etc/passwd",
+                        "a/../../b"):
+            with self.subTest(value=hostile):
+                nasty = Seed.make("username", "placeholder")
+                object.__setattr__(nasty, "value", hostile)
+                rel, _ = runner._write_raw(self.dir, "src", nasty, b"x")
+                written = (self.dir / rel).resolve()
+                self.assertTrue(
+                    str(written).startswith(str(base)),
+                    f"{hostile!r} escaped raw/: {written}")
 
 
 class Provenance(unittest.TestCase):
@@ -118,3 +131,115 @@ class Provenance(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProvenanceSurvivesStorage(unittest.TestCase):
+    """
+    The gap this class exists to close.
+
+    `provenance` and `truncated` were computed on Result and never written to
+    the database, so they vanished between the collection and the only place
+    anyone reads: the report. The custody table went on telling the reader to
+    "verify with sha256sum" for dork packs this engine generated itself and
+    for payloads the DPPA guard deliberately rewrote.
+
+    Testing Result.to_dict() did not catch it, because asdict() round-trips
+    the object in memory and never touches SQLite.
+    """
+
+    def setUp(self):
+        import tempfile as _tf
+        from pathlib import Path as _P
+        import store as _store
+        self.store_mod = _store
+        self.s = _store.Store(_P(_tf.mkdtemp()))
+        self.cid = self.s.new_case("provenance", max_depth=1)
+
+    def _save(self, **kw):
+        base = dict(source="src", seed_key="username:x", status="ok",
+                    started_at="2026-01-01T00:00:00+00:00",
+                    finished_at="2026-01-01T00:00:01+00:00",
+                    verified_endpoint=True, raw_path="raw/x.bin",
+                    sha256="deadbeef")
+        base.update(kw)
+        self.s.save_result(self.cid, runner.Result(**base))
+
+    def test_the_column_exists(self):
+        cols = {r[1] for r in self.s.db.execute("PRAGMA table_info(results)")}
+        self.assertIn("provenance", cols)
+        self.assertIn("truncated", cols)
+
+    def test_filtered_is_still_filtered_when_read_back(self):
+        self._save(provenance="filtered", dppa_dropped=["owner_name"])
+        row = self.s.results(self.cid)[0]
+        self.assertEqual(row["provenance"], "filtered")
+
+    def test_generated_is_still_generated_when_read_back(self):
+        self._save(provenance="generated", status="manual")
+        self.assertEqual(self.s.results(self.cid)[0]["provenance"], "generated")
+
+    def test_truncation_survives(self):
+        self._save(truncated=True)
+        self.assertTrue(self.s.results(self.cid)[0]["truncated"])
+
+    def test_the_report_tells_the_reader_what_the_hash_covers(self):
+        """
+        A hash presented without its provenance invites verification against
+        an endpoint that, for two of the four kinds, was never contacted.
+        """
+        import report
+        self._save(provenance="filtered")
+        self._save(provenance="generated", seed_key="username:y")
+        txt = report.render_txt(self.s, self.cid)
+        self.assertIn("filtered", txt)
+        self.assertIn("generated", txt)
+        self.assertIn("provenance", txt.lower())
+
+
+class Reconciliation(unittest.TestCase):
+    """
+    synchronous=NORMAL trades an fsync per row for 6.8x throughput and keeps
+    per-row commits, so a dead worker loses nothing. A power cut can still
+    lose the last rows while their captures, which ARE fsynced, survive on
+    disk. That leaves evidence nothing accounts for.
+
+    Paying synchronous=FULL on every write to defend against that would be
+    buying insurance against the rarer event with the commoner cost.
+    Detecting it turns a silent condition into a reported one.
+    """
+
+    def setUp(self):
+        import tempfile as _tf
+        from pathlib import Path as _P
+        import store as _store
+        self.s = _store.Store(_P(_tf.mkdtemp()))
+        self.cid = self.s.new_case("reconcile", max_depth=1)
+        self.seed = Seed.make("username", "builderman")
+
+    def test_a_clean_case_reconciles(self):
+        rel, digest = runner._write_raw(
+            self.s.case_dir(self.cid), "src", self.seed, b"{}")
+        self.s.save_result(self.cid, runner.Result(
+            source="src", seed_key=self.seed.key, status="ok",
+            started_at="t", finished_at="t", verified_endpoint=True,
+            raw_path=rel, sha256=digest))
+        out = self.s.reconcile(self.cid)
+        self.assertEqual(out["orphans"], [])
+        self.assertEqual(out["missing"], [])
+
+    def test_a_capture_with_no_row_is_reported_as_an_orphan(self):
+        """The power-cut shape: the file was fsynced, the row was not."""
+        rel, _ = runner._write_raw(
+            self.s.case_dir(self.cid), "src", self.seed, b"{}")
+        out = self.s.reconcile(self.cid)
+        self.assertEqual(len(out["orphans"]), 1)
+        self.assertIn(rel.replace(chr(92), "/"), out["orphans"][0])
+
+    def test_a_row_pointing_at_nothing_is_reported_too(self):
+        """Evidence deleted or moved out from under a finished case."""
+        self.s.save_result(self.cid, runner.Result(
+            source="src", seed_key=self.seed.key, status="ok",
+            started_at="t", finished_at="t", verified_endpoint=True,
+            raw_path="raw/gone.bin", sha256="deadbeef"))
+        out = self.s.reconcile(self.cid)
+        self.assertEqual(out["missing"], ["raw/gone.bin"])

@@ -20,6 +20,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -40,6 +41,30 @@ TIMEOUT_KILL = 10      # grace between SIGTERM and SIGKILL for a process group
 # gets truncated to 200k before storage anyway. Hitting the cap is recorded on
 # the Result rather than passing silently.
 MAX_PAYLOAD = 8 * 1024 * 1024
+MAX_STDERR = 256 * 1024        # a traceback is useful; a loop printing is not
+
+# Hard ceiling on what a tool may write to disk, applied to the child itself.
+#
+# Redirecting output to a file bounds this worker's memory but not the disk:
+# a runaway tool can still fill the partition, and sherlock and maigret write
+# their own files into the case directory with no quota at all. RLIMIT_FSIZE
+# makes the kernel stop the child with SIGXFSZ instead.
+#
+# Generous on purpose. It is a backstop against a tool gone mad, not a budget
+# for a legitimately large maigret run.
+MAX_CHILD_FILE = 256 * 1024 * 1024
+
+try:
+    import resource
+
+    def _limit_child() -> None:
+        """Runs in the child between fork and exec."""
+        resource.setrlimit(resource.RLIMIT_FSIZE,
+                           (MAX_CHILD_FILE, MAX_CHILD_FILE))
+except ImportError:
+    # Windows has no resource module. The engine only runs cases on Linux;
+    # this keeps it importable so the suite can run anywhere.
+    _limit_child = None
 
 # Where the tools actually live. The engine CANNOT depend on the caller's
 # PATH: this whole project exists so you can start a case from a phone, close
@@ -105,7 +130,11 @@ AUTH_MARKERS = {
                     "401 Unauthorized", "challenge_required",
                     "Please wait a few minutes", "checkpoint_required",
                     "Login required", "not logged in"),
-    "psn_profile": ("invalid npsso", "token expired", "authentication"),
+    # "psn_profile" used to be here. It is gone with the source: that entry
+    # was written for a binary (psnawp-lookup) that does not exist anywhere,
+    # from memory rather than from a package. A marker list for a source that
+    # was removed is dead weight that reads like coverage.
+    # test_markers_only_name_real_sources keeps it from coming back.
 }
 
 
@@ -256,6 +285,50 @@ def _resolve(prog: str) -> str | None:
     return shutil.which(prog)
 
 
+def _kill_tree(p: subprocess.Popen) -> None:
+    """
+    Stop the tool and everything it spawned, politely then not.
+
+    The group matters: a plain p.kill() reaps only the process started here,
+    and amass and subfinder fan out into children that outlive it, keep
+    hammering upstream APIs and keep holding CPU. After a few timeouts the
+    box is saturated by orphans nothing is waiting on.
+
+    os.killpg is POSIX. On Windows there is no process group to signal, so
+    fall back to killing the one process: cases are run on Linux and this
+    only keeps the engine usable elsewhere instead of raising AttributeError
+    from inside the timeout handler, which is the worst place to discover a
+    portability problem.
+    """
+    has_pg = hasattr(os, "killpg") and hasattr(os, "getpgid")
+
+    def _signal(sig) -> None:
+        if has_pg:
+            os.killpg(os.getpgid(p.pid), sig)
+        elif sig == signal.SIGTERM:
+            p.terminate()
+        else:
+            p.kill()
+
+    try:
+        _signal(signal.SIGTERM)
+        p.wait(timeout=TIMEOUT_KILL)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    except (ProcessLookupError, PermissionError, OSError):
+        return                      # already gone
+
+    try:
+        _signal(signal.SIGKILL if has_pg else signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        p.wait(timeout=TIMEOUT_KILL)
+    except subprocess.TimeoutExpired:
+        pass                        # unkillable: let the caller report it
+
+
 def _run_cli(src: Source, seed: Seed, case_dir: Path) -> tuple[bytes, str | None]:
     """No shell. The seed value is never interpreted by a shell."""
     outdir = str(case_dir / "tools")
@@ -279,35 +352,35 @@ def _run_cli(src: Source, seed: Seed, case_dir: Path) -> tuple[bytes, str | None
 
     limit = getattr(src, "timeout", None) or TIMEOUT_CLI
 
-    # start_new_session puts the tool in its own process group so the timeout
-    # can kill the whole tree. subprocess.run(timeout=...) only kills the
-    # process it spawned: amass and subfinder fan out into children that
-    # survive, keep hammering upstream APIs and keep holding CPU. After a few
-    # timeouts the box is saturated by orphans nothing is waiting on.
-    try:
-        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             shell=False, cwd=str(DIR_ENGINE),
-                             start_new_session=True)
-    except FileNotFoundError:
-        return b"", f"tool not executable: {argv[0]}"
-
+    # Output goes to temporary FILES, not to pipes read with communicate().
+    #
+    # communicate() buffers both streams in memory before anything can look
+    # at them, so a tool that prints 500 MB costs 500 MB of RSS in this
+    # worker. Trimming the result to MAX_PAYLOAD afterwards caps what gets
+    # stored and does nothing at all for the peak, which is the number that
+    # kills the box. Through a file the kernel holds it and we read back only
+    # the ceiling.
     killed = False
-    try:
-        out_b, err_b = p.communicate(timeout=limit)
-    except subprocess.TimeoutExpired:
-        killed = True
+    with tempfile.TemporaryFile() as fout, tempfile.TemporaryFile() as ferr:
         try:
-            os.killpg(os.getpgid(p.pid), signal.SIGTERM)
-            out_b, err_b = p.communicate(timeout=TIMEOUT_KILL)
-        except (subprocess.TimeoutExpired, ProcessLookupError, PermissionError):
-            try:
-                os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-            try:
-                out_b, err_b = p.communicate(timeout=TIMEOUT_KILL)
-            except subprocess.TimeoutExpired:
-                out_b, err_b = b"", b""
+            p = subprocess.Popen(
+                argv, stdout=fout, stderr=ferr,
+                shell=False, cwd=str(DIR_ENGINE),
+                start_new_session=True,
+                preexec_fn=_limit_child if _limit_child else None)
+        except FileNotFoundError:
+            return b"", f"tool not executable: {argv[0]}"
+
+        try:
+            p.wait(timeout=limit)
+        except subprocess.TimeoutExpired:
+            killed = True
+            _kill_tree(p)
+
+        fout.seek(0)
+        ferr.seek(0)
+        out_b = fout.read(MAX_PAYLOAD + 1)
+        err_b = ferr.read(MAX_STDERR)
 
     payload = (out_b or b"")
     if err_b:
@@ -487,7 +560,12 @@ def run(src: Source, seed: Seed, case_dir: Path, env: dict) -> Result:
         wire, err = _run_cli(src, seed, case_dir)
         if err and not wire:
             return Result(status="error", finished_at=_now(), error=err, **base)
-        rel, digest = _write_raw(case_dir, src.name, seed, wire, "wire")
+        # "wire+stderr", not "wire": the payload is stdout and stderr joined
+        # by this engine, so the hash covers that join and not a single
+        # stream the tool actually emitted. Close enough to matter, different
+        # enough to say.
+        prov = "wire+stderr" if b"--- stderr ---" in wire else "wire"
+        rel, digest = _write_raw(case_dir, src.name, seed, wire, prov)
         # Decode only to inspect. `wire` stays the thing that was hashed.
         blob = wire.decode("utf-8", "replace")
         truncated = b"--- truncated by engine ---" in wire
@@ -496,7 +574,7 @@ def run(src: Source, seed: Seed, case_dir: Path, env: dict) -> Result:
                           raw_path=rel, sha256=digest, auth_lost=True,
                           error="the tool's session or login died; this answer "
                                 "does not count as 'found nothing'",
-                          truncated=truncated, **base)
+                          truncated=truncated, provenance=prov, **base)
 
         state = "ok" if blob.strip() else "empty"
         # Semantic emptiness applies to CLI too, not only to HTTP. A tool that
@@ -514,7 +592,8 @@ def run(src: Source, seed: Seed, case_dir: Path, env: dict) -> Result:
 
         return Result(status=state,
                       finished_at=_now(), raw_path=rel, sha256=digest,
-                      data=blob, error=err, truncated=truncated, **base)
+                      data=blob, error=err, truncated=truncated,
+                      provenance=prov, **base)
 
     # -------------------------------------------------------------- http
     if src.kind == HTTP:
@@ -551,7 +630,7 @@ def run(src: Source, seed: Seed, case_dir: Path, env: dict) -> Result:
         # protected fields must never be stored) but it means the hash covers
         # a redaction, and the report has to say so instead of implying the
         # bytes came off the wire intact.
-        if src.name == "plate_to_vin" and isinstance(parsed, dict):
+        if getattr(src, "dppa_guard", False) and isinstance(parsed, dict):
             parsed, dropped = dppa_filter(parsed)
             blob = json.dumps(parsed, ensure_ascii=False, indent=2).encode("utf-8")
             provenance = "filtered"

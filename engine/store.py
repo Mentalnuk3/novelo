@@ -66,6 +66,18 @@ PRAGMA journal_mode=WAL;
 -- is durable against process death (the case still resumes) and only exposed
 -- to OS or power loss. Measured here: 2,611 -> 17,649 seeds/s, 6.8x, with no
 -- change to crash behaviour.
+--
+-- The honest cost, which the first version of this comment left out: the raw
+-- captures ARE fsynced, so a power cut can leave a capture on disk whose
+-- result row never landed. An orphan is the worst state a chain of custody
+-- can be in, because the evidence exists and nothing accounts for it. Using
+-- that same argument to reject batched commits and then accepting it here
+-- would have been having it both ways.
+--
+-- It is answered by Store.reconcile(), which compares raw/ against the rows
+-- in both directions and is rendered in the report. The condition is rare,
+-- detectable and now reported; paying an fsync on every write to prevent it
+-- would be buying insurance against the rarer event at the commoner cost.
 PRAGMA synchronous=NORMAL;
 CREATE TABLE IF NOT EXISTS cases (
   id TEXT PRIMARY KEY, label TEXT, created_at TEXT,
@@ -108,6 +120,15 @@ MIGRATIONS: list[list[str]] = [
     ["ALTER TABLE seeds ADD COLUMN claimed_by TEXT",
      "ALTER TABLE seeds ADD COLUMN claimed_at TEXT",
      "CREATE INDEX IF NOT EXISTS ix_seeds_claim ON seeds(case_id, state, claimed_at)"],
+    # What the sha256 covers, carried all the way to the report.
+    #
+    # Result already had `provenance`, and it died here: the row was written
+    # without it, so the custody table said "verify with sha256sum" for dork
+    # packs this engine generated itself and for payloads the DPPA guard
+    # deliberately rewrote. A field computed and dropped before the only
+    # place anyone reads it is documentation, not behaviour.
+    ["ALTER TABLE results ADD COLUMN provenance TEXT DEFAULT 'wire'",
+     "ALTER TABLE results ADD COLUMN truncated INTEGER DEFAULT 0"],
 ]
 
 # A claim older than this is assumed dead and may be taken by another worker.
@@ -127,6 +148,47 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
         self._migrate()
+
+    def reconcile(self, cid: str) -> dict:
+        """
+        Compare what is on disk against what the database knows.
+
+        synchronous=NORMAL keeps every write committing on its own and stops
+        fsyncing each one, which is safe against the worker dying and exposed
+        only to the machine losing power. The raw captures ARE fsynced, so
+        that narrow window can leave a capture on disk whose result row never
+        landed: an orphan, and an orphan is the worst state a chain of
+        custody can be in, because the evidence exists and nothing accounts
+        for it.
+
+        Choosing synchronous=FULL would close the window at 6.8x the cost of
+        every write, to defend against an event rarer than the power cuts
+        this lab has already had. Detecting it is better than paying for it
+        continuously: the condition becomes a reported fact instead of a
+        silent one.
+
+        Returns the two directions of disagreement:
+          orphans  capture on disk with no row pointing at it
+          missing  row pointing at a capture that is not there
+        """
+        rows = self.db.execute(
+            "SELECT raw_path, sha256 FROM results "
+            "WHERE case_id=? AND raw_path IS NOT NULL", (cid,)).fetchall()
+        known = {r["raw_path"] for r in rows}
+
+        case_dir = self.case_dir(cid)
+        raw_dir = case_dir / "raw"
+        on_disk = set()
+        if raw_dir.is_dir():
+            on_disk = {str(p.relative_to(case_dir)).replace("\\", "/")
+                       for p in raw_dir.iterdir() if p.is_file()}
+
+        known_n = {k.replace("\\", "/") for k in known}
+        return {
+            "orphans": sorted(on_disk - known_n),
+            "missing": sorted(known_n - on_disk),
+            "checked": len(rows),
+        }
 
     def close(self) -> None:
         """
@@ -321,18 +383,29 @@ class Store:
         next_pending() only looks at `pending`, without this the seed is never
         picked up again and the case hangs forever with no error showing.
 
-        It only reclaims seeds whose claim is older than stale_seconds. The
-        previous version reset every running seed unconditionally, which meant
-        a second worker starting on a live case yanked the seed out from under
-        the first one that was still working on it.
+        stale_seconds <= 0 means "take everything back, whatever its age".
+        That is what a resume wants: cli.py will not start a worker while a
+        live pid exists, so a seed still running belongs to a dead one, and
+        honouring its claim strands it while the case reports finished.
+
+        A positive value only reclaims claims older than that, which is what
+        a second worker sharing one database needs so it does not yank a seed
+        out from under someone still collecting it.
+
+        The zero case is handled by dropping the condition, NOT by comparing
+        against `now`. Timestamps have one-second resolution, so `claimed_at <
+        now` is false for anything claimed in the current second, and a
+        reclaim-everything call quietly reclaimed nothing.
         """
-        cutoff = (datetime.now(timezone.utc)
-                  - timedelta(seconds=stale_seconds)).isoformat(timespec="seconds")
-        cur = self.db.execute(
-            "UPDATE seeds SET state=?, claimed_by=NULL, claimed_at=NULL "
-            "WHERE case_id=? AND state=? "
-            "AND (claimed_at IS NULL OR claimed_at < ?)",
-            (PENDING, cid, RUNNING, cutoff))
+        sql = ("UPDATE seeds SET state=?, claimed_by=NULL, claimed_at=NULL "
+               "WHERE case_id=? AND state=?")
+        args: list = [PENDING, cid, RUNNING]
+        if stale_seconds > 0:
+            cutoff = (datetime.now(timezone.utc)
+                      - timedelta(seconds=stale_seconds)).isoformat(timespec="seconds")
+            sql += " AND (claimed_at IS NULL OR claimed_at < ?)"
+            args.append(cutoff)
+        cur = self.db.execute(sql, args)
         self.db.commit()
         return cur.rowcount
 
@@ -346,14 +419,16 @@ class Store:
     def save_result(self, cid: str, res: runner.Result) -> None:
         self.db.execute(
             "INSERT INTO results(case_id,source,seed_key,status,started_at,"
-            "finished_at,raw_path,sha256,error,verified,dppa_dropped,data_json)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "finished_at,raw_path,sha256,error,verified,dppa_dropped,data_json,"
+            "provenance,truncated)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (cid, res.source, res.seed_key, res.status, res.started_at,
              res.finished_at, res.raw_path, res.sha256, res.error,
              int(res.verified_endpoint),
              json.dumps(res.dppa_dropped) if res.dppa_dropped else None,
              json.dumps(res.data, ensure_ascii=False, default=str)[:200_000]
-             if res.data is not None else None))
+             if res.data is not None else None,
+             res.provenance, int(res.truncated)))
         self.db.commit()
 
     def results(self, cid: str) -> list[sqlite3.Row]:
@@ -388,12 +463,29 @@ _WHY_DERIVED = {
 _WHY_HANDLE = "a platform handle is also a username"
 
 
-def work_case(store: Store, cid: str, env: dict, on_event=None) -> dict:
+def work_case(store: Store, cid: str, env: dict, on_event=None,
+              reclaim_stale: int = 0) -> dict:
     """
     Drain the case queue until no pending seed is left.
 
     This runs on the box. If your connection drops, it carries on. `on_event`
     is only for the live log while you happen to be watching.
+
+    `reclaim_stale` is 0 on purpose: take back EVERY seed left in `running`,
+    however recently it was claimed.
+
+    cli.py refuses to start a worker while _alive() finds a live pid for the
+    case, so by the time this function runs, any seed still marked running
+    belongs to a worker that is provably dead. Honouring its claim would
+    strand that seed: the queue would drain around it, set_case_status(DONE)
+    would fire, and the case would report finished with a lead never
+    collected. Silently, which is the worst version.
+
+    That is exactly what a 15-minute default did here. Reconnect inside the
+    window, which is the normal case, and the in-flight seed was skipped.
+
+    Raise it only for a caller that genuinely shares one database with
+    another live worker, where a claim may belong to someone still working.
     """
     case = store.get_case(cid)
     if not case:
@@ -406,7 +498,7 @@ def work_case(store: Store, cid: str, env: dict, on_event=None) -> dict:
         if on_event:
             on_event(msg)
 
-    stuck = store.reset_running(cid)
+    stuck = store.reset_running(cid, stale_seconds=reclaim_stale)
     if stuck:
         emit(f"resuming {stuck} seed(s) left hanging")
 
