@@ -585,17 +585,52 @@ EXTRACTORS = {
 }
 
 
+def _trim_url(u: str) -> str:
+    """
+    Drop punctuation a URL picked up from the prose around it.
+
+    THIS USED TO BE `u.rstrip(".,;)")` AND IT CORRUPTED REAL FINDINGS.
+
+    A case was run against a handle that genuinely ends in three dots. The
+    tools honoured it and reported, correctly,
+
+        https://www.bandcamp.com/<handle>...
+
+    and the rstrip turned that into a URL for a DIFFERENT handle, one without
+    the dots, which is a different account and possibly a different person.
+    The report then showed a profile nobody had checked, and the raw capture
+    beside it said something else.
+
+    So: brackets and the separators never end a URL, and still go. A dot is
+    the ambiguous one, because a URL at the end of a sentence looks the same
+    as a handle ending in a dot. A RUN of them does not: no sentence ends in
+    "..." immediately after a URL often enough to be worth corrupting every
+    handle that does. One trailing dot is treated as punctuation, two or more
+    are treated as part of the value.
+
+    This is a heuristic and it can still be wrong, in one direction only: an
+    ellipsis typed after a URL in prose survives into the lead. That is a
+    visible piece of noise, which is the error worth having, because the
+    other direction silently rewrites evidence.
+    """
+    u = u.rstrip(",;)]}>\"'")
+    if u.endswith(".") and not u.endswith(".."):
+        u = u[:-1]
+    return u
+
+
 def _generic(text: str) -> list[tuple[str, str]]:
     """Regex over raw output. Yields less than a known shape, but catches the rest."""
     out: list[tuple[str, str]] = []
     # sorted(): set iteration order varies with PYTHONHASHSEED, so the same
     # case replayed produced the same findings in a different order and the
     # two reports could not be diffed.
+    # (_trim_url below; see why a blanket rstrip was wrong.)
     for e in sorted(set(_RE_EMAIL.findall(text))):
         if _useful_email(e):
             out.append((EMAIL, e))
     for u in sorted(set(_RE_URL.findall(text))):
-        u = u.rstrip(".,;)")
+        u = _trim_url(u)
         if _useful_url(u):
             out.append((URL, u))
     return out

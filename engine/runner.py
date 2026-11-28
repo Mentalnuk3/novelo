@@ -195,6 +195,45 @@ def _net_broken(text: str) -> bool:
     return any(m in low for m in NET_BROKEN)
 
 
+# ===================================================== a run that stopped
+#
+# A tool that DIED rather than finished. Not the same as one that ran and
+# reported nothing, and not the same as one that exits non-zero by design.
+#
+# The case that prompted this: a handle that genuinely ends in three dots made
+# sherlock build the hostname "<handle>....<site>", whose empty DNS label
+# urllib3 refuses with LocationParseError. sherlock does not catch it, so it
+# died partway through its site list after printing five hits. The engine
+# recorded `ok`, and the report showed five findings with nothing to suggest
+# the remaining several hundred sites were never checked.
+#
+# A partial run is the worst thing an investigation can be handed, because it
+# reads exactly like a complete one. "Not found" is a finding. "I stopped
+# early and did not say so" is a false finding.
+CRASHED = (
+    "traceback (most recent call last)",
+    "fatal error:",
+    "panic: ",
+    "segmentation fault",
+)
+
+
+def _crashed(text: str) -> bool:
+    """
+    Evidence IN THE OUTPUT that the tool died rather than finished.
+
+    Deliberately not "rc != 0". whois exits 1 on a perfectly good NXDOMAIN
+    answer, measured at 2255 bytes of correct response, and treating that as
+    a crash would mark every non-existent domain as a broken source. A
+    traceback is direct evidence; an exit code on its own is not, which is
+    the same reasoning that keeps _net_broken from being used alone.
+    """
+    if not text:
+        return False
+    low = text.lower()
+    return any(m in low for m in CRASHED)
+
+
 # ======================================================= semantic emptiness
 
 # HTTP 200 with a body saying "nothing found" is not a success. The runner
@@ -288,6 +327,11 @@ class Result:
     # Without this field the report claims wire provenance for all three.
     provenance: str = "wire"
     truncated: bool = False         # payload hit MAX_PAYLOAD and was cut
+    # The tool produced real output AND then died. The findings above it are
+    # genuine, so this is not an error and the leads are kept; what is false
+    # is the impression that the source was exhausted. Says why, in a sentence
+    # the report prints. See _crashed.
+    incomplete: str | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -689,10 +733,23 @@ def run(src: Source, seed: Seed, case_dir: Path, env: dict) -> Result:
                               f"not count as 'found nothing'"),
                 **base)
 
+        # The tool got somewhere and then fell over. Its findings are real and
+        # are kept, so this is NOT an error: downgrading it would throw away
+        # genuine leads and extract() would refuse the result entirely. What
+        # has to go is the silence. A source that checked five sites out of
+        # five hundred and crashed looks, in a report, exactly like one that
+        # checked all five hundred and found five.
+        incomplete = None
+        if rc != 0 and _crashed(blob):
+            incomplete = (f"{src.name} crashed after producing output "
+                          f"(rc={rc}). What it returned is real but PARTIAL: "
+                          f"it stopped early, so anything it did not reach is "
+                          f"unchecked, not absent.")
+
         return Result(status=state,
                       finished_at=_now(), raw_path=rel, sha256=digest,
                       data=blob, error=err, truncated=truncated,
-                      provenance=prov, **base)
+                      provenance=prov, incomplete=incomplete, **base)
 
     # -------------------------------------------------------------- http
     if src.kind == HTTP:

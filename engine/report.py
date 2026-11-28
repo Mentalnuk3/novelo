@@ -67,6 +67,13 @@ def _collect(store, cid: str) -> dict:
             and (sources.by_name(r["source"]) or {}).get("kind") == sources.HTTP}),
         "errors": [r for r in results if r["status"] == "error"],
         "skipped": [r for r in results if r["status"] == "skipped"],
+        # Ran, produced real findings, then died partway. Its own section,
+        # because it is the one failure that LOOKS like a clean result: the
+        # findings are genuine and the silence about everything it never
+        # reached is not. Guarded with .keys() so a case collected before the
+        # column existed still renders.
+        "incomplete": [r for r in results
+                       if "incomplete" in r.keys() and r["incomplete"]],
         "dppa": [r for r in results if r["dppa_dropped"]],
         # A lead that made it onto the map but was never chased, because its
         # weight was low this deep. It needs its own section: seeing the box on
@@ -583,6 +590,19 @@ def render_html(store, cid: str) -> str:
         a(f'<div class="kpi"><b>{k}</b><span>{n}</span></div>')
     a('</div>')
 
+    # ------------------------------------------ fontes que pararam no meio
+    if d["incomplete"]:
+        a('<div class="card aviso"><b>Sources that did not finish.</b> These '
+          'produced real findings and then stopped. What they returned is '
+          'good; what they did <b>not</b> return is unchecked, not absent. '
+          'Read any gap as a question rather than an answer.<ul>')
+        for r in d["incomplete"]:
+            raw = (f' <span class="mono">({E(r["raw_path"])})</span>'
+                   if r["raw_path"] else "")
+            a(f'<li><b class="mono">{E(r["source"])}</b> &mdash; '
+              f'{E(r["incomplete"])}{raw}</li>')
+        a('</ul></div>')
+
     # ------------------------------------------- fontes que nem chegaram a rodar
     if d["skipped"]:
         a('<div class="card aviso"><b>Sources that never ran.</b> These were '
@@ -811,6 +831,17 @@ def render_txt(store, cid: str) -> str:
           f"Depth       : {c['max_depth']}",
           f"Leads       : {p.get('total',0)}  ({len(d['discovered'])} discovered by the engine)",
           f"Collections : {p.get('results',0)}  ({len(d['errors'])} with errors)", ""]
+
+    if d["incomplete"]:
+        L += ["-" * 68, "SOURCES THAT DID NOT FINISH",
+              "These produced real findings and then stopped. What they",
+              "returned is good; what they did NOT return is unchecked, not",
+              "absent. Read any gap below as a question, not an answer.", ""]
+        for r in d["incomplete"]:
+            L.append(f"  {r['source']}: {r['incomplete']}")
+            if r["raw_path"]:
+                L.append(f"      the full output, crash included: {r['raw_path']}")
+        L.append("")
 
     cruz = _crossrefs(d["seeds"])
     if cruz:

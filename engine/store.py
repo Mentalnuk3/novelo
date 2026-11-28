@@ -148,6 +148,12 @@ MIGRATIONS: list[list[str]] = [
             PRIMARY KEY (case_id, seed_key, source)
         )""",
      "CREATE INDEX IF NOT EXISTS ix_seed_sources ON seed_sources(case_id, seed_key)"],
+    # A source that produced output and then died. Recorded separately from
+    # `error` because the findings are real and are kept: what is false is
+    # the impression that the source was exhausted. A tool that checked five
+    # sites of five hundred and crashed reads, in a report, exactly like one
+    # that checked all five hundred and found five.
+    ["ALTER TABLE results ADD COLUMN incomplete TEXT"],
 ]
 
 # A claim older than this is assumed dead and may be taken by another worker.
@@ -466,15 +472,15 @@ class Store:
         self.db.execute(
             "INSERT INTO results(case_id,source,seed_key,status,started_at,"
             "finished_at,raw_path,sha256,error,verified,dppa_dropped,data_json,"
-            "provenance,truncated)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "provenance,truncated,incomplete)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (cid, res.source, res.seed_key, res.status, res.started_at,
              res.finished_at, res.raw_path, res.sha256, res.error,
              int(res.verified_endpoint),
              json.dumps(res.dppa_dropped) if res.dppa_dropped else None,
              json.dumps(res.data, ensure_ascii=False, default=str)[:200_000]
              if res.data is not None else None,
-             res.provenance, int(res.truncated)))
+             res.provenance, int(res.truncated), res.incomplete))
         self.db.commit()
 
     def results(self, cid: str) -> list[sqlite3.Row]:
