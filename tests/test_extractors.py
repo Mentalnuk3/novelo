@@ -17,11 +17,15 @@ nothing is worse, because the report then says "no leads" with confidence.
 RULE: no new source gets merged without at least one fixture here.
 test_every_extractor_has_a_fixture enforces it.
 
-Fixtures are named `<source>__<scenario>.json` and hold SANITISED captures:
-the shape is real, the values are not. Real investigations never go in this
-directory, which is public.
+Fixtures are named `<source>__<scenario>.json`, or `.txt` where the source
+returns plain text as whois and the CLI tools do. They hold SANITISED
+captures: the shape is real, the values are not. Real investigations never go
+in this directory, which is public, and neither does a bystander whose
+details a real capture happened to include. Two tests at the bottom of
+RealCaptures enforce that rather than trusting whoever adds the next one.
 """
 import json
+import re
 import unittest
 from pathlib import Path
 
@@ -45,8 +49,28 @@ DEGENERATE = [
 ]
 
 
+# Fixtures named for something that is not an extractor. These feed other
+# test files (sherlock's two captures drive the runner's failure detectors in
+# test_failure_vs_empty.py) and must not be mistaken for a dead extractor.
+NOT_EXTRACTORS = {"sherlock"}
+
+
 def _fixtures_for(source: str) -> list[Path]:
-    return sorted(FIXTURES.glob(f"{source}__*.json"))
+    """
+    Every capture for one source, JSON or text.
+
+    `.txt` matters: whois and the CLI tools return plain text, and globbing
+    only `.json` meant a text source could never leave the debt list below no
+    matter how many real captures it had.
+    """
+    return sorted(list(FIXTURES.glob(f"{source}__*.json"))
+                  + list(FIXTURES.glob(f"{source}__*.txt")))
+
+
+def _load_fixture(path: Path):
+    """A capture as its extractor receives it: parsed JSON, or raw text."""
+    raw = path.read_text(encoding="utf-8")
+    return raw if path.suffix == ".txt" else json.loads(raw)
 
 
 class Robustness(unittest.TestCase):
@@ -73,7 +97,7 @@ class Robustness(unittest.TestCase):
         parent = Seed.make("username", "builderman")
         for name, fn in sorted(chain.EXTRACTORS.items()):
             for path in _fixtures_for(name):
-                data = json.loads(path.read_text(encoding="utf-8"))
+                data = _load_fixture(path)
                 for pair in fn(data, parent):
                     with self.subTest(source=name, fixture=path.name):
                         self.assertIsInstance(pair, tuple)
@@ -91,7 +115,7 @@ class Fixtures(unittest.TestCase):
         for name, fn in sorted(chain.EXTRACTORS.items()):
             for path in _fixtures_for(name):
                 with self.subTest(source=name, fixture=path.name):
-                    data = json.loads(path.read_text(encoding="utf-8"))
+                    data = _load_fixture(path)
                     try:
                         fn(data, parent)
                     except Exception as e:          # noqa: BLE001
@@ -101,8 +125,9 @@ class Fixtures(unittest.TestCase):
     def test_every_fixture_names_a_registered_source(self):
         """A fixture for a source that no longer exists is dead weight and
         hides the fact that its extractor went away."""
-        known = set(chain.EXTRACTORS)
-        for path in sorted(FIXTURES.glob("*.json")):
+        known = set(chain.EXTRACTORS) | NOT_EXTRACTORS
+        for path in sorted(list(FIXTURES.glob("*.json"))
+                           + list(FIXTURES.glob("*.txt"))):
             source = path.name.split("__", 1)[0]
             with self.subTest(fixture=path.name):
                 self.assertIn(source, known,
@@ -191,16 +216,33 @@ class KnownShapes(unittest.TestCase):
 #
 # Nothing new goes in here. A source added without a fixture fails the build.
 WITHOUT_FIXTURES_YET = {
-    "exif_meta",
-    "minecraft_uuid",
-    "nhtsa_vin",
-    "roblox_history",
-    "roblox_profile",
+    # All four are gated on a key this project does not hold. steam_* needs
+    # STEAM_API_KEY and xbox_profile needs an OpenXBL key; without one the
+    # endpoint returns an authorisation error, and an auth error captured as
+    # a fixture would pin the shape of the refusal, not the shape of a
+    # response. Run `engine/apikey.sh steam|xbox` and capture then.
     "steam_friends",
     "steam_resolve",
     "steam_summary",
-    "whois_domain",
     "xbox_profile",
+}
+
+# Sources whose NEGATIVE path is captured and whose POSITIVE path is not.
+#
+# This exists because leaving the distinction out would have quietly lied.
+# roblox_history is the pivot that relinks a renamed account to what it did
+# before, and the capture here proves only the empty case: five accounts were
+# queried live (ids 1, 2, 16, 156, 261, 48103520) and every one came back
+# `{"previousPageCursor":null,"nextPageCursor":null,"data":[]}`, because none
+# of them ever paid to change name. The envelope is therefore confirmed; the
+# shape of an element INSIDE `data` is not, and that element is the only part
+# the extractor reads. Roblox rate-limits this endpoint hard (HTTP 429 after
+# a couple of calls), so finding a renamed account is a patient job, not a
+# loop. Fabricating the element was the alternative and is worse: the test
+# would then assert the shape this engine guessed, which is exactly how
+# xbox_profile shipped broken.
+POSITIVE_PATH_UNCONFIRMED = {
+    "roblox_history",
 }
 
 
@@ -236,6 +278,24 @@ class Coverage(unittest.TestCase):
             "these now have fixtures (or no longer exist) and must come out "
             "of WITHOUT_FIXTURES_YET: " + ", ".join(resolved))
 
+    def test_a_half_covered_source_cannot_dodge_the_fixture_rule(self):
+        """
+        POSITIVE_PATH_UNCONFIRMED weakens nothing: a name may sit there only
+        once it has a real capture of its own. Otherwise it would become a
+        second place to park a source with no fixture at all.
+        """
+        for name in sorted(POSITIVE_PATH_UNCONFIRMED):
+            with self.subTest(source=name):
+                self.assertIn(name, chain.EXTRACTORS,
+                              f"{name} is not a registered extractor")
+                self.assertTrue(
+                    _fixtures_for(name),
+                    f"{name} claims a captured negative path but has no "
+                    f"fixture; it belongs in WITHOUT_FIXTURES_YET instead")
+                self.assertNotIn(
+                    name, WITHOUT_FIXTURES_YET,
+                    f"{name} cannot be in both lists")
+
     def test_the_remaining_debt_is_visible(self):
         """Not an assertion. Prints what is still uncovered, every run."""
         missing = sorted(name for name in chain.EXTRACTORS
@@ -244,6 +304,253 @@ class Coverage(unittest.TestCase):
             print(f"\n  [fixture debt] {len(missing)} of "
                   f"{len(chain.EXTRACTORS)} extractors have no real-shape "
                   f"fixture: {', '.join(missing)}")
+        if POSITIVE_PATH_UNCONFIRMED:
+            print(f"  [partial] negative path only, positive path never seen: "
+                  f"{', '.join(sorted(POSITIVE_PATH_UNCONFIRMED))}")
+
+
+class RealCaptures(unittest.TestCase):
+    """
+    The captures taken on 28/11/2026 against the live endpoints, each pinned
+    to what the extractor actually returned rather than to what reading the
+    code suggested it would.
+    """
+
+    def _load(self, name):
+        return _load_fixture(FIXTURES / name)
+
+    # ------------------------------------------------------------ minecraft
+
+    def test_minecraft_yields_the_current_name(self):
+        out = chain.EXTRACTORS["minecraft_uuid"](
+            self._load("minecraft_uuid__found.json"),
+            Seed.make("minecraft", "notch"))
+        self.assertEqual([("username", "Notch")], out)
+
+    def test_minecraft_404_body_yields_nothing(self):
+        """
+        Mojang answers a missing name with 200-shaped JSON carrying `path`
+        and `errorMessage`. There is no `name` key, so nothing is seeded;
+        the error text must not be mined either.
+        """
+        out = chain.EXTRACTORS["minecraft_uuid"](
+            self._load("minecraft_uuid__no_such_name.json"),
+            Seed.make("minecraft", "notch"))
+        self.assertEqual([], out)
+
+    # --------------------------------------------------------------- roblox
+
+    def test_roblox_profile_yields_the_stable_id_and_the_handle(self):
+        """
+        The live response carries two fields the extractor's own comment did
+        not mention, `requestedUsername` and `hasVerifiedBadge`. Neither may
+        become a seed.
+        """
+        out = chain.EXTRACTORS["roblox_profile"](
+            self._load("roblox_profile__found.json"),
+            Seed.make("roblox", "builderman"))
+        self.assertIn(("roblox", "156"), out)
+        self.assertIn(("username", "builderman"), out)
+        self.assertEqual(2, len(out), f"something extra leaked: {out}")
+
+    def test_roblox_profile_does_not_repeat_the_display_name(self):
+        """
+        displayName equals name on this account. Seeding it as a NAME would
+        invent a person called "builderman", so the extractor only yields it
+        when the two differ.
+        """
+        out = chain.EXTRACTORS["roblox_profile"](
+            self._load("roblox_profile__found.json"),
+            Seed.make("roblox", "builderman"))
+        self.assertNotIn("name", [k for k, _ in out])
+
+    def test_roblox_profile_on_an_unknown_name_yields_nothing(self):
+        """`{"data":[]}` with HTTP 200: found nothing, and not an error."""
+        out = chain.EXTRACTORS["roblox_profile"](
+            self._load("roblox_profile__no_such_name.json"),
+            Seed.make("roblox", "builderman"))
+        self.assertEqual([], out)
+
+    def test_roblox_history_with_no_previous_names_yields_nothing(self):
+        """
+        The cursor keys are present and `data` is empty. The extractor must
+        not mine the envelope: `previousPageCursor` is null here, and a
+        change that started seeding cursors would fill the queue with None.
+        """
+        out = chain.EXTRACTORS["roblox_history"](
+            self._load("roblox_history__no_previous_names.json"),
+            Seed.make("roblox", "156"))
+        self.assertEqual([], out)
+
+    # ---------------------------------------------------------------- nhtsa
+
+    def test_nhtsa_decodes_despite_a_check_digit_complaint(self):
+        """
+        THIS IS THE ONE WORTH READING.
+
+        The capture carries ErrorCode "1" and ErrorText "Check Digit (9th
+        position) does not calculate properly", and decodes the vehicle
+        correctly anyway. Any future "improvement" that bails out when
+        ErrorCode is not "0" silently kills this source, and with it the
+        recall lookup that chains off the VEHICLE seed.
+        """
+        data = self._load("nhtsa_vin__found.json")
+        self.assertEqual("1", data["Results"][0]["ErrorCode"])
+        out = chain.EXTRACTORS["nhtsa_vin"](
+            data, Seed.make("vin", "1FTFW1ET5DFC10312"))
+        self.assertEqual([("vehicle", "FORD|F-150|2013")], out)
+
+    def test_nhtsa_on_a_junk_vin_yields_nothing(self):
+        """
+        The endpoint answers 200 with every field present and EMPTY, rather
+        than an error. Make, Model and ModelYear are "", so the guard that
+        requires all three is what stops a VEHICLE seed of "||" reaching the
+        recall endpoint.
+        """
+        out = chain.EXTRACTORS["nhtsa_vin"](
+            self._load("nhtsa_vin__bad_vin.json"),
+            Seed.make("vin", "1FTFW1ET5DFC10312"))
+        self.assertEqual([], out)
+
+    # ----------------------------------------------------------------- exif
+
+    def test_exif_yields_the_person_and_the_coordinates(self):
+        out = chain.EXTRACTORS["exif_meta"](
+            self._load("exif_meta__found.json"),
+            Seed.make("url", "https://exemplo.org/foto-publicada.jpg"))
+        self.assertIn(("name", "Fulano de Tal"), out)
+        self.assertIn(("address", "-22.951916, -43.210487"), out)
+
+    def test_exif_coordinates_survive_arriving_as_numbers(self):
+        """
+        meta.py passes exiftool -n, so GPSLatitude and GPSLongitude come back
+        as JSON NUMBERS, not strings. The extractor formats them, which works
+        for floats; a future `.strip()` on them would raise AttributeError
+        and take the source down.
+        """
+        fields = self._load("exif_meta__found.json")["metadata"]
+        self.assertIsInstance(fields["GPSLatitude"], float)
+        self.assertIsInstance(fields["GPSLongitude"], float)
+
+    def test_exif_metadata_naming_only_software_yields_nothing(self):
+        """
+        Artist "Microsoft Word" is the common case, and seeding it would send
+        the engine off to dork a word processor across four search engines.
+        """
+        out = chain.EXTRACTORS["exif_meta"](
+            self._load("exif_meta__only_software.json"),
+            Seed.make("url", "https://exemplo.org/documento.jpg"))
+        self.assertEqual([], out)
+
+    # ---------------------------------------------------------------- whois
+
+    def test_whois_keeps_the_organisation_and_drops_every_redaction(self):
+        """
+        The nasa.gov capture carries thirty-seven REDACTED FOR PRIVACY lines,
+        among them Registrant Name and Registrant Email, both keys the
+        extractor reads. Not one of them may become a seed: a case holding a
+        person called "REDACTED FOR PRIVACY" then sends sherlock, maigret and
+        four dork engines after that phrase.
+
+        The floor is thirty rather than the exact count, so a registry
+        trimming a field does not fail the test it is not about.
+        """
+        raw = self._load("whois_domain__redacted.txt")
+        self.assertGreater(raw.count("REDACTED FOR PRIVACY"), 30)
+        out = chain.EXTRACTORS["whois_domain"](
+            raw, Seed.make("domain", "nasa.gov"))
+        self.assertEqual(
+            [("name", "National Aeronautics and Space Administration")], out)
+
+    def test_whois_br_dialect_yields_the_contact_icann_hides(self):
+        """
+        Why the whois source exists at all. registro.br still publishes a
+        named person and a reachable address where an ICANN registry returns
+        REDACTED, and on the real capture this fixture was sanitised from,
+        one of those addresses was the technical contact's personal Gmail.
+        """
+        out = chain.EXTRACTORS["whois_domain"](
+            self._load("whois_domain__br_dialect.txt"),
+            Seed.make("domain", "exemplo-sa.com.br"))
+        kinds = {k for k, _ in out}
+        self.assertIn("name", kinds)
+        self.assertIn("email", kinds)
+        self.assertIn(("name", "Fulano de Tal"), out)
+        self.assertIn(("email", "beltrano.detal@gmail.com"), out)
+
+    def test_whois_does_not_mine_the_registrar_boilerplate(self):
+        """
+        Both captures end in pages of legal notice carrying icann.org URLs
+        and cert.br mailboxes. The allow-list extractor is what keeps those
+        out; the generic regex behind it would take all of them.
+        """
+        for name in ("whois_domain__redacted.txt",
+                     "whois_domain__br_dialect.txt"):
+            out = chain.EXTRACTORS["whois_domain"](
+                self._load(name), Seed.make("domain", "exemplo-sa.com.br"))
+            with self.subTest(fixture=name):
+                for _, value in out:
+                    self.assertNotIn("icann.org", value)
+                    self.assertNotIn("cert.br", value)
+                    self.assertNotIn("registro.br", value)
+
+    def test_a_fixture_naming_a_person_declares_itself_sanitised(self):
+        """
+        A guard on the directory itself, not on an extractor.
+
+        The live .br capture named a real person and carried his personal
+        Gmail. It was sanitised before being saved, and this is what stops
+        the next one being committed raw: a capture that holds contact keys
+        has to say, in the file, that its values were replaced.
+
+        The check is deliberately structural. Listing the real name and
+        address here as forbidden strings would have put them in this public
+        repository through the test instead of the fixture, which is the
+        same leak by a longer route.
+        """
+        contact_keys = ("person:", "e-mail:", "responsible:",
+                        "registrant name:", "registrant email:")
+        for path in sorted(FIXTURES.glob("*.txt")):
+            text = path.read_text(encoding="utf-8")
+            low = text.lower()
+            if not any(k in low for k in contact_keys):
+                continue
+            with self.subTest(fixture=path.name):
+                # A response that redacts its own contacts needs no notice:
+                # there was nothing to replace.
+                if "redacted" in low:
+                    continue
+                self.assertIn(
+                    "SANITISED", text,
+                    f"{path.name} carries contact fields and no SANITISED "
+                    f"notice. Either the values were replaced and the file "
+                    f"must say so, or a real person's details are about to "
+                    f"be published.")
+
+    def test_no_fixture_carries_this_networks_exit_address(self):
+        """
+        Several tools echo the querying IP back. registro.br puts it in the
+        response header, which means a raw capture records the exit address
+        of whatever box ran the engine. That is this operator's
+        infrastructure, not the subject's, and it does not belong in a
+        public repository either.
+        """
+        exit_ip = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
+        allowed = {
+            "203.0.113", "198.51.100", "192.0.2",   # RFC 5737, for documents
+            "127.0.0", "0.0.0", "255.255.255",
+        }
+        for path in sorted(list(FIXTURES.glob("*.json"))
+                           + list(FIXTURES.glob("*.txt"))):
+            text = path.read_text(encoding="utf-8")
+            for found in set(exit_ip.findall(text)):
+                prefix = found.rsplit(".", 1)[0]
+                with self.subTest(fixture=path.name, ip=found):
+                    self.assertIn(
+                        prefix, allowed,
+                        f"{path.name} holds the address {found}. If that is "
+                        f"a capture artefact, replace it with one from the "
+                        f"RFC 5737 documentation ranges.")
 
 
 if __name__ == "__main__":

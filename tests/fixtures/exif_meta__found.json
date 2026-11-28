@@ -1,0 +1,14 @@
+{
+  "url": "https://exemplo.org/foto-publicada.jpg",
+  "metadata": {
+    "Make": "NIKON CORPORATION",
+    "Model": "NIKON D7500",
+    "Software": "Ferramenta de exemplo",
+    "Artist": "Fulano de Tal",
+    "Copyright": "Exemplo, nao use",
+    "OwnerName": "Fulano de Tal",
+    "GPSLatitude": -22.951916,
+    "GPSLongitude": -43.210487,
+    "GPSPosition": "-22.951916 -43.210487"
+  }
+}

@@ -1,0 +1,64 @@
+% SANITISED CAPTURE. Real whois response from whois.registro.br, 28/11/2026,
+% with every personal value replaced. The structure is untouched: key names,
+% the twelve-column padding, the blank-line-separated contact blocks, the
+% nic-hdl-br handles referenced from owner-c and tech-c, and the % comment
+% lines. That structure is the whole point, because this dialect is the one
+% that still publishes a contact where ICANN registries redact it.
+%
+% What was replaced, and why: the live response named the technical contact
+% and carried his PERSONAL Gmail address. This file lives in a public
+% repository. The engine's own reason for querying whois does not extend to
+% publishing a bystander's address in a test fixture.
+%
+% Copyright (c) Nic.br - Use of this data is governed by the Use and
+% Privacy Policy at https://registro.br/upp . Distribution,
+% commercialization, reproduction, and use for advertising or similar
+% purposes are expressly prohibited.
+% 2026-11-28T15:42:32-03:00 - 203.0.113.9
+
+domain:      exemplo-sa.com.br
+owner:       EXEMPLO BRASILEIRA S.A. - EXEMPLO
+ownerid:     00.000.000/0001-00
+responsible: Fulano de Tal
+country:     BR
+owner-c:     FULDT324
+tech-c:      BELTR100
+nserver:     ns-187.awsdns-23.com
+nsstat:      20261128 AA
+nslastaa:    20261128
+nserver:     ns-1611.awsdns-09.co.uk
+nsstat:      20261128 AA
+nslastaa:    20261128
+nserver:     ns-1151.awsdns-15.org
+nsstat:      20261128 AA
+nslastaa:    20261128
+nserver:     ns-828.awsdns-39.net
+nsstat:      20261128 AA
+nslastaa:    20261128
+dsrecord:    60977 ECDSA-SHA-256 0BACAD803A5F7DE624202A4337B32AF0DCF5F190DDC15D7FF97E99B72848A242
+dsstatus:    20261128 DSOK
+dslastok:    20261128
+created:     19960614 #9632
+changed:     20250711
+expires:     20300614
+status:      published
+
+nic-hdl-br:  FULDT324
+person:      Fulano de Tal
+e-mail:      propriedade_intelect@exemplo-sa.com.br
+country:     BR
+created:     20250905
+changed:     20250905
+
+nic-hdl-br:  BELTR100
+person:      Beltrano Barroso de Tal Neto
+e-mail:      beltrano.detal@gmail.com
+country:     BR
+created:     20250115
+changed:     20250207
+
+% Security and mail abuse issues should also be addressed to cert.br,
+% respectivelly to cert@cert.br and mail-abuse@cert.br
+%
+% whois.registro.br only accepts exact match queries for domains,
+% registrants, contacts, tickets, providers, IPs, and ASNs.
