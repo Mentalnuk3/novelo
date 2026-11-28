@@ -259,9 +259,13 @@ def _platform_and_handle(url: str) -> tuple[str, str] | None:
 
     for seg in reversed([s for s in (u.path or "").split("/") if s]):
         h = _clean_handle(unquote(seg))
+        # No test for a dot here. There was one, reading "a dot means a
+        # filename", and it threw away real handles: a run returned the
+        # account "fulano.tal" and the report demoted it out of the
+        # profile list. Dots are ordinary in handles. The filename case is
+        # already handled above, by extension, before this loop starts.
         if (not h or h in _GENERIC_SEGMENTS or _VERSION_SEGMENT.match(h)
                 or _UUID_SEGMENT.match(h)
-                or "." in h                      # a filename, not a handle
                 or not _LOOKS_LIKE_HANDLE.match(h)):
             continue
         return host, h

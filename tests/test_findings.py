@@ -123,6 +123,16 @@ class HandleFromUrl(unittest.TestCase):
         self.assertNotIn("5c27f1b9-c9c2-4fe6-50f3-46f4daedc000",
                          got or ("", ""))
 
+    def test_a_dot_inside_a_handle_is_normal(self):
+        """
+        A run returned the account "fulano.tal" and a rule reading "a dot
+        means a filename" demoted it out of the profile list entirely. The
+        filename case is decided by extension, before this ever matters.
+        """
+        self.assertEqual(
+            ("kick.com", "fulano.tal"),
+            report._platform_and_handle("https://kick.com/fulano.tal/"))
+
     def test_a_filename_is_not_a_handle(self):
         self.assertIsNone(
             report._platform_and_handle("https://example.net/img/photo.jpg"))
