@@ -2,6 +2,8 @@
 
 **A ball of yarn. Pull one thread and the next comes with it.**
 
+<img src="novelo.jpg" alt="A ball of dark yarn with a single thread pulled out of it" width="420">
+
 Novelo is an OSINT engine that chains. You give it one lead. It works out which
 sources accept that kind of lead, runs them, stores every raw response with a
 SHA-256 hash, pulls new leads out of the response, and starts over.
