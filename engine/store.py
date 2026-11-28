@@ -129,6 +129,25 @@ MIGRATIONS: list[list[str]] = [
     # place anyone reads it is documentation, not behaviour.
     ["ALTER TABLE results ADD COLUMN provenance TEXT DEFAULT 'wire'",
      "ALTER TABLE results ADD COLUMN truncated INTEGER DEFAULT 0"],
+    # Corroboration. Until now the FIRST source to produce a value owned it
+    # and every later confirmation was thrown away, because extract() drops
+    # anything already in `seen`. Measured on case a real case:
+    # duolingo.com was found by sherlock, maigret AND whatsmyname, four more
+    # domains by two tools each, and the report showed none of it. Every lead
+    # in that case carried weight 45, so the score separated nothing.
+    #
+    # One row per (seed, source). The seed table keeps its single origin, so
+    # the graph and the chain of custody are unchanged; this sits beside it
+    # and answers a different question: who else saw this.
+    ["""CREATE TABLE IF NOT EXISTS seed_sources (
+            case_id  TEXT    NOT NULL,
+            seed_key TEXT    NOT NULL,
+            source   TEXT    NOT NULL,
+            weight   INTEGER NOT NULL,
+            seen_at  TEXT    NOT NULL,
+            PRIMARY KEY (case_id, seed_key, source)
+        )""",
+     "CREATE INDEX IF NOT EXISTS ix_seed_sources ON seed_sources(case_id, seed_key)"],
 ]
 
 # A claim older than this is assumed dead and may be taken by another worker.
@@ -336,6 +355,33 @@ class Store:
             return True
         except sqlite3.IntegrityError:
             return False
+
+    def record_seed_source(self, cid: str, seed_key: str, source: str,
+                           weight: int) -> None:
+        """
+        Note that `source` also produced this value.
+
+        Called for the source that first yielded the seed AND for every later
+        one whose finding was suppressed as a duplicate. The primary key makes
+        it idempotent, which is the point: a case replayed, or a seed collected
+        twice by two workers, must not inflate the count. Corroboration only
+        means anything if it counts DISTINCT sources.
+        """
+        self.db.execute(
+            "INSERT OR IGNORE INTO seed_sources(case_id,seed_key,source,"
+            "weight,seen_at) VALUES(?,?,?,?,?)",
+            (cid, seed_key, source, int(weight), _now()))
+        self.db.commit()
+
+    def seed_sources(self, cid: str) -> dict[str, list[dict]]:
+        """{seed key: [{source, weight}, ...]} for the whole case."""
+        out: dict[str, list[dict]] = {}
+        for r in self.db.execute(
+                "SELECT seed_key, source, weight FROM seed_sources "
+                "WHERE case_id=? ORDER BY weight DESC, source", (cid,)):
+            out.setdefault(r["seed_key"], []).append(
+                {"source": r["source"], "weight": r["weight"]})
+        return out
 
     def seen_keys(self, cid: str) -> set[str]:
         return {r["key"] for r in
@@ -612,10 +658,24 @@ def work_case(store: Store, cid: str, env: dict, on_event=None,
                 failed = True
                 continue
 
-            for new in chain.extract(res, src, seed, seen, max_depth):
+            # Values this source produced that were already known. They are
+            # not new leads and they are not nothing: they are the only
+            # corroboration a passive engine ever gets, and the report ranks
+            # on them.
+            confirmations: list[tuple[str, str, int]] = []
+            for new in chain.extract(res, src, seed, seen, max_depth,
+                                     confirmations=confirmations):
                 if store.add_seed(cid, new, parent=seed.key):
                     seen.add(new.key)
+                    store.record_seed_source(cid, new.key, src.name,
+                                             new.confidence)
                     emit(f"      + {new}  (from {new.origin})")
+            for key_, source_, weight_ in confirmations:
+                store.record_seed_source(cid, key_, source_, weight_)
+            if confirmations:
+                distinct = len({k for k, _, _ in confirmations})
+                emit(f"      = {distinct} lead(s) already known, confirmed "
+                     f"again by {src.name}")
 
         store.mark_seed(cid, seed.key, ERROR if failed else DONE)
 

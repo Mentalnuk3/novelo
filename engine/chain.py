@@ -77,6 +77,10 @@ NOISE_HOSTS = frozenset({
     "dns-parking.com", "domaincontrol.com", "registrar-servers.com",
     # Google profile photos: same case as the Xbox avatars.
     "googleusercontent.com", "lh3.googleusercontent.com",
+    # Cloudflare Images, seen in a real maigret run as an avatar URL whose
+    # path is an account hash and a file UUID. It reached the report as a
+    # discovered lead and then as a "profile" whose handle was the UUID.
+    "imagedelivery.net", "imgix.net", "cloudinary.com", "akamaized.net",
     # The tools' OWN infrastructure. sherlock loads its site list from
     # raw.githubusercontent.com and checks for releases against
     # api.github.com, and it prints both URLs when either one fails. The list
@@ -724,12 +728,25 @@ def derived_seeds(seed: Seed, seen: set[str], max_depth: int) -> list[Seed]:
 
 
 def extract(res: Result, src: Source, parent: Seed,
-            seen: set[str], max_depth: int = MAX_DEPTH_DEFAULT) -> list[Seed]:
+            seen: set[str], max_depth: int = MAX_DEPTH_DEFAULT,
+            confirmations: list[tuple[str, str, int]] | None = None
+            ) -> list[Seed]:
     """
     New seeds out of a Result.
 
     `seen` is mutated: any key leaving here is marked as seen immediately, so
     the same seed is not queued twice by two different sources.
+
+    `confirmations`, when given, collects (seed key, source, weight) for every
+    value this source produced that was ALREADY known. Those used to vanish:
+    the first tool to find a handle owned it and the second and third agreeing
+    left no trace, which is why every lead in a real case came out weighted
+    the same. A second tool finding the same thing is not noise, it is the
+    only corroboration an entirely passive engine can get.
+
+    It is a list and not a set on purpose: the caller writes one row per
+    (seed, source) and the database key collapses repeats, so counting stays
+    a question about DISTINCT sources rather than about how often a loop ran.
     """
     if res.status not in ("ok", "manual"):
         return []
@@ -803,7 +820,13 @@ def extract(res: Result, src: Source, parent: Seed,
                           depth=parent.depth + 1, confidence=weight)
         except ValueError:
             continue       # failed validation, drop it quietly
-        if s.key == parent.key or s.key in seen:
+        if s.key == parent.key:
+            continue
+        if s.key in seen:
+            # Already found by an earlier source. Not a new lead, but a
+            # confirmation, and the report scores on exactly this.
+            if confirmations is not None:
+                confirmations.append((s.key, src.name, weight))
             continue
         seen.add(s.key)
         new.append(s)

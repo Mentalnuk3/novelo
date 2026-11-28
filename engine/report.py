@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import html
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from seeds import (
     ADDRESS, BATTLENET, EMAIL, INSTAGRAM, LABELS, MINECRAFT, NAME, PHONE,
-    PLATE, PSN, ROBLOX, STEAM, TIKTOK, USERNAME, VIN, XBOX,
+    PLATE, PSN, ROBLOX, STEAM, TIKTOK, URL, USERNAME, VIN, XBOX,
 )
 from runner import ENGINES, build_dorks
 import sources
@@ -41,9 +43,14 @@ def _collect(store, cid: str) -> dict:
     seeds_ = store.db.execute(
         "SELECT * FROM seeds WHERE case_id=? ORDER BY depth, added_at", (cid,)).fetchall()
     results = store.results(cid)
+    # Every source that produced each value, not only the first. Empty for a
+    # case collected before the table existed; _findings falls back to the
+    # seed's own weight so those still render.
+    by_key = store.seed_sources(cid)
     return {
         "case": case,
         "seeds": seeds_,
+        "findings": _findings(seeds_, by_key),
         "results": results,
         "prog": store.progress(cid),
         "typed_in": [s for s in seeds_ if not s["origin"]],
@@ -121,6 +128,261 @@ def _crossrefs(seeds_: list) -> list[dict]:
                     f"{LABELS.get(b['kind'], b['kind'])}")
         out.append(d)
     return out
+
+
+# ========================================================= possiveis achados
+#
+# Why this section exists.
+#
+# The report used to print every lead in the order it was found, each with the
+# weight of whatever produced it. On a real case that meant thirty-nine lines
+# reading `weight: 45`, because every command line tool yields the same
+# number. A score where everything scores the same ranks nothing, and a reader
+# with no ranking reads the first five lines and stops.
+#
+# Two things were being thrown away, both measured on case a real case:
+#
+#   1. AGREEMENT. duolingo.com was found by sherlock, maigret AND whatsmyname;
+#      four more platforms by two tools each. extract() suppressed every
+#      repeat as a duplicate, so the report could not tell the difference
+#      between three tools agreeing and one tool guessing.
+#
+#   2. The same account reached by different URLs. sherlock returns
+#      `duolingo.com/profile/builderman` and whatsmyname returns the API URL
+#      `duolingo.com/2017-06-30/users?username=...`. Same platform, same
+#      handle, same account, counted as two unrelated findings.
+#
+# Both are fixed below, and the second is what makes the first work: the
+# agreement is only visible once the URLs are consolidated.
+
+# Bonus for independent agreement. Deliberately shallow, and capped well under
+# 100, for a reason worth stating: sherlock, maigret and whatsmyname SHARE
+# much of their site list. Three of them agreeing is three programs running
+# similar checks against the same platform, not three independent witnesses.
+# It is evidence, and it is weaker evidence than the count suggests.
+CORROBORATION_BONUS = {1: 0, 2: 15}
+CORROBORATION_BONUS_MANY = 25
+
+# Nothing the engine found may score as high as something the investigator
+# typed. A typed seed is 100 because you vouched for it.
+MAX_DISCOVERED_SCORE = 95
+
+# Path segments that are route furniture, never the handle. Taking the first
+# segment after a known prefix got this wrong on real URLs:
+# /users/profiles/minecraft/builderman gave "profiles" and
+# /user/tools/users_rating/?username=builderman gave "tools". Reading from the
+# END and skipping these gives the handle in both.
+_GENERIC_SEGMENTS = frozenset({
+    "u", "user", "users", "profile", "profiles", "people", "member",
+    "members", "author", "authors", "account", "accounts", "channel",
+    "channels", "id", "search", "query", "avatar", "original", "api",
+    "index", "home", "about", "tools", "minecraft", "detail", "view",
+})
+
+# Query parameters that carry the handle explicitly. Checked first, because
+# when one is present it is unambiguous.
+_QUERY_KEYS = ("username", "user", "handle", "name", "q", "query")
+
+_LOOKS_LIKE_HANDLE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{1,38}$")
+_VERSION_SEGMENT = re.compile(r"^v\d+$|^\d{4}-\d{2}-\d{2}$")
+# A UUID is an asset identifier, never somebody's handle. Without this, an
+# avatar URL on an image CDN became a "profile" whose handle was the file's
+# UUID. A purely numeric id is NOT excluded: wikimapia and Roblox name
+# accounts that way and those are real profiles.
+_UUID_SEGMENT = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+# A served file. The extension list is short on purpose: only what the tools
+# actually emit as avatars and documents, so a handle that happens to end in
+# a dotted word is not mistaken for one.
+_FILENAME = re.compile(
+    r".+\.(?:jpe?g|png|gif|webp|svg|bmp|ico|mp4|mov|webm|mp3|wav|pdf|docx?|"
+    r"xlsx?|pptx?|zip|gz|tar|json|xml|txt|css|js|html?)$", re.I)
+
+
+def _clean_handle(raw: str) -> str:
+    """
+    Normalise a handle for GROUPING only; the original URL is still printed.
+
+    Trailing punctuation is stripped because it is never part of a handle and
+    it was splitting real groups: a case run against the value "builderman..."
+    produced URLs carrying the dots alongside tool output that had cleaned
+    them, so the same account on the same platform landed in two groups.
+    """
+    h = raw.strip().lstrip("@").rstrip(".,;:!-_")
+    return h.lower()
+
+
+def _platform_and_handle(url: str) -> tuple[str, str] | None:
+    """
+    (platform, handle) for a profile URL, or None when it is not one.
+
+    The platform is the host without `www.`, which is enough here: these URLs
+    come from tools that check one site per entry, so two URLs on the same
+    host carrying the same handle are the same account. Going further and
+    parsing registrable domains would need the Public Suffix List, a
+    dependency this project already refused once for the whois name servers.
+
+    None is the honest answer for a URL with no handle in it, such as a bare
+    host or a CDN asset. Inventing a handle from the last path segment turned
+    an avatar URL into a profile called "original".
+    """
+    try:
+        u = urlparse(url)
+    except ValueError:
+        return None
+    host = (u.netloc or "").lower().split(":")[0]
+    if host.startswith("www."):
+        host = host[4:]
+    if not host or "." not in host:
+        return None
+
+    # A URL whose last segment is a file is an asset, not a profile, and
+    # walking back past it finds the directory: /img/photo.jpg answered
+    # "img". Bail out rather than invent a handle from a folder name.
+    segments = [s for s in (u.path or "").split("/") if s]
+    if segments and _FILENAME.match(unquote(segments[-1])):
+        return None
+
+    for key in _QUERY_KEYS:
+        m = re.search(rf"(?:^|&){re.escape(key)}=([^&]+)", u.query or "", re.I)
+        if m:
+            h = _clean_handle(unquote(m.group(1)))
+            if _LOOKS_LIKE_HANDLE.match(h):
+                return host, h
+
+    for seg in reversed([s for s in (u.path or "").split("/") if s]):
+        h = _clean_handle(unquote(seg))
+        if (not h or h in _GENERIC_SEGMENTS or _VERSION_SEGMENT.match(h)
+                or _UUID_SEGMENT.match(h)
+                or "." in h                      # a filename, not a handle
+                or not _LOOKS_LIKE_HANDLE.match(h)):
+            continue
+        return host, h
+    return None
+
+
+def _who(sources_: list) -> str:
+    """
+    Who reported it, said in a way that cannot be misread as certainty.
+
+    "confirmed by" is reserved for more than one source. A single tool saying
+    something is not a confirmation of anything, and labelling it as one is
+    how a report starts overstating what it knows.
+    """
+    names = [s for s in sources_ if s]
+    if not names:
+        return "source not recorded"
+    if len(names) == 1:
+        return f"reported only by {names[0]}"
+    return f"reported by {len(names)}: {', '.join(names)}"
+
+
+def _score(base: int, n_sources: int) -> int:
+    """Source strength, plus a shallow bonus for independent agreement."""
+    bonus = CORROBORATION_BONUS.get(n_sources, CORROBORATION_BONUS_MANY)
+    return max(1, min(MAX_DISCOVERED_SCORE, int(base) + bonus))
+
+
+def _searched_handles(seeds_: list) -> set[str]:
+    """Handles the investigator typed, normalised the way groups are."""
+    kinds = {USERNAME, INSTAGRAM, TIKTOK, ROBLOX, STEAM, XBOX, PSN,
+             MINECRAFT, BATTLENET}
+    return {_clean_handle(str(s["value"])) for s in seeds_
+            if not s["origin"] and s["kind"] in kinds}
+
+
+def _handle_matches(handle: str, searched: set[str]) -> bool:
+    """
+    Is this the handle that was searched for, or a different one?
+
+    Containment both ways, because the tools clean the value differently:
+    a case run against "builderman..." produced both "builderman..." and "builderman".
+    A platform answering with an unrelated handle is not necessarily wrong,
+    it may be an alias, but it is a different claim and gets said out loud
+    rather than scored down, which would bury a genuine alias.
+    """
+    if not handle or not searched:
+        return True          # nothing to compare against: make no claim
+    return any(handle == s or handle in s or s in handle for s in searched)
+
+
+def _findings(seeds_: list, by_key: dict[str, list[dict]]) -> dict:
+    """
+    What the engine believes it found, grouped by type and ranked.
+
+    `by_key` is store.seed_sources(): every source that produced each value,
+    not just the first. It is empty for a case collected before that table
+    existed, and the fallback is the seed's own weight, so an old case still
+    renders, just without any agreement to show.
+    """
+    def contributors(s) -> list[dict]:
+        rows = by_key.get(s["key"]) or []
+        if rows:
+            return rows
+        w = s["confidence"] if s["confidence"] is not None else 100
+        return [{"source": s["origin"], "weight": w}] if s["origin"] else []
+
+    profiles: dict[tuple[str, str], dict] = {}
+    plain: dict[str, list[dict]] = {}
+
+    for s in seeds_:
+        if not s["origin"]:
+            continue                  # typed in: it has its own section
+        rows = contributors(s)
+        base = max([r["weight"] for r in rows], default=
+                   s["confidence"] if s["confidence"] is not None else 50)
+        names = {r["source"] for r in rows if r["source"]}
+
+        pair = _platform_and_handle(str(s["value"])) if s["kind"] == URL else None
+        if pair:
+            g = profiles.setdefault(pair, {
+                "platform": pair[0], "handle": pair[1],
+                "urls": [], "sources": set(), "base": 0,
+                "depth": s["depth"], "noted": True})
+            g["urls"].append(str(s["value"]))
+            g["sources"] |= names
+            g["base"] = max(g["base"], base)
+            g["depth"] = min(g["depth"], s["depth"])
+            # A group counts as chased if ANY of its URLs was.
+            g["noted"] = g["noted"] and s["state"] == "noted"
+        else:
+            plain.setdefault(s["kind"], []).append({
+                "value": str(s["value"]),
+                "sources": sorted(names),
+                "score": _score(base, len(names)),
+                "depth": s["depth"],
+                "noted": s["state"] == "noted",
+            })
+
+    searched = _searched_handles(seeds_)
+    grouped = []
+    for (platform, handle), g in profiles.items():
+        grouped.append({
+            "platform": platform, "handle": handle,
+            "urls": sorted(set(g["urls"])),
+            "sources": sorted(g["sources"]),
+            "score": _score(g["base"], len(g["sources"])),
+            "depth": g["depth"], "noted": g["noted"],
+            "other_handle": not _handle_matches(handle, searched),
+        })
+    grouped.sort(key=lambda g: (-g["score"], -len(g["sources"]), g["platform"]))
+    for kind in plain:
+        plain[kind].sort(key=lambda f: (-f["score"], f["value"]))
+
+    return {
+        "profiles": grouped,
+        "plain": plain,
+        # Agreement is the headline, so say how much of it there is.
+        "corroborated": sum(1 for g in grouped if len(g["sources"]) > 1)
+                        + sum(1 for v in plain.values()
+                              for f in v if len(f["sources"]) > 1),
+    }
+
+
+# The order the groups are printed in: what identifies a person first, what
+# only matters once crossed with something else last.
+FINDING_ORDER = (NAME, EMAIL, PHONE, USERNAME, INSTAGRAM, TIKTOK, ROBLOX,
+                 STEAM, XBOX, PSN, MINECRAFT, BATTLENET, ADDRESS, VIN, PLATE)
 
 
 # ================================================================== grafo
@@ -361,9 +623,57 @@ def render_html(store, cid: str) -> str:
         a(f'<div class="card"><span class="tag">{E(LABELS.get(s["kind"], s["kind"]))}'
           f'</span> <b class="mono">{E(s["value"])}</b></div>')
 
+    f = d["findings"]
+    if f["profiles"] or f["plain"]:
+        a('<h2>Possible findings</h2>'
+          '<p class="sub">None of this was typed. Strongest first. The '
+          '<b>score</b> measures <b>agreement</b>, not identity: it rises '
+          'when more than one source reports the same thing. A high score '
+          'means the tools agree a handle exists there. It does <b>not</b> '
+          'mean the account belongs to your subject, and nothing here was '
+          'opened or verified &mdash; this engine never touches the target. '
+          'Read agreement cautiously: sherlock, maigret and whatsmyname '
+          'share much of their site list, so three of them matching is '
+          'three similar checks, not three independent witnesses.</p>')
+
+        ordered = [k for k in FINDING_ORDER if f["plain"].get(k)]
+        ordered += [k for k in sorted(f["plain"]) if k not in FINDING_ORDER]
+        for kind in ordered:
+            items = f["plain"][kind]
+            a(f'<h3>{E(LABELS.get(kind, kind))} ({len(items)})</h3>'
+              '<table><tr><th>Score</th><th>Value</th>'
+              '<th>Reported by</th><th>Chased</th></tr>')
+            for it in items:
+                a(f'<tr><td class="mono"><b>{it["score"]}</b></td>'
+                  f'<td class="mono">{E(it["value"][:120])}</td>'
+                  f'<td>{E(_who(it["sources"]))}</td>'
+                  f'<td>{"no, noted only" if it["noted"] else "yes"}</td></tr>')
+            a('</table>')
+
+        if f["profiles"]:
+            a(f'<h3>Profiles ({len(f["profiles"])} platforms)</h3>'
+              '<p class="sub">One row per platform. Two tools reaching the '
+              'same handle by different URLs are one finding, not two.</p>'
+              '<table><tr><th>Score</th><th>Platform</th><th>Handle</th>'
+              '<th>Reported by</th><th>URLs</th></tr>')
+            for g in f["profiles"]:
+                flag = ('<br><span class="tag">different handle from the '
+                        'one searched</span>' if g["other_handle"] else "")
+                links = "<br>".join(
+                    f'<span class="mono">{E(u[:110])}</span>'
+                    for u in g["urls"])
+                a(f'<tr><td class="mono"><b>{g["score"]}</b></td>'
+                  f'<td class="mono">{E(g["platform"])}</td>'
+                  f'<td class="mono">{E(g["handle"] or "-")}{flag}</td>'
+                  f'<td>{E(_who(g["sources"]))}</td>'
+                  f'<td>{links}</td></tr>')
+            a('</table>')
+
     if d["discovered"]:
-        a(f'<h2>Discovered by the engine ({len(d["discovered"])})</h2>'
-          '<p class="sub">None of this was typed. All of it came out of an earlier collection. '
+        a(f'<h2>Every lead, as it was found ({len(d["discovered"])})</h2>'
+          '<p class="sub">The complete list, in collection order. The section '
+          'above is the same material ranked and consolidated; this is what '
+          'the case recorded, lead by lead. '
           'The <b>weight</b> says where the lead came from: 90 is a verified API '
           'response, 30 is a regex hit in raw text. A low weight does not mean '
           'wrong, it means unconfirmed.</p>'
@@ -539,9 +849,64 @@ def render_txt(store, cid: str) -> str:
         L.append(f"  [{LABELS.get(s['kind'], s['kind'])}] {s['value']}")
     L.append("")
 
+    f = d["findings"]
+    if f["profiles"] or f["plain"]:
+        L += ["-" * 68, "POSSIBLE FINDINGS",
+              "Nothing here was typed by the investigator. Strongest first.",
+              "",
+              "  The score is AGREEMENT, not identity. It rises when more than",
+              "  one source reports the same thing, and a high score means the",
+              "  tools agree a handle exists there. It does NOT mean the",
+              "  account belongs to your subject, and nothing below was opened",
+              "  or verified: this engine never touches the target.",
+              "",
+              "  Treat agreement cautiously. sherlock, maigret and whatsmyname",
+              "  share much of their site list, so three of them matching is",
+              "  three similar checks, not three independent witnesses.",
+              ""]
+
+        for kind in FINDING_ORDER:
+            items = f["plain"].get(kind)
+            if not items:
+                continue
+            L.append(f"  {LABELS.get(kind, kind).upper()} ({len(items)})")
+            for it in items:
+                mark = "  [noted only, not chased]" if it["noted"] else ""
+                L.append(f"    {it['score']:>3}  {it['value']}{mark}")
+                L.append(f"         {_who(it['sources'])}")
+            L.append("")
+
+        # Anything with a kind outside the order above still has to appear.
+        for kind, items in sorted(f["plain"].items()):
+            if kind in FINDING_ORDER:
+                continue
+            L.append(f"  {LABELS.get(kind, kind).upper()} ({len(items)})")
+            for it in items:
+                L.append(f"    {it['score']:>3}  {it['value']}")
+                L.append(f"         {_who(it['sources'])}")
+            L.append("")
+
+        if f["profiles"]:
+            L += [f"  PROFILES ({len(f['profiles'])} platforms)",
+                  "  One line per platform. Two tools reaching the same handle",
+                  "  by different URLs are one finding, not two.", ""]
+            for g in f["profiles"]:
+                who = g["handle"] or "(no handle in the URL)"
+                mark = "  [noted only, not chased]" if g["noted"] else ""
+                if g["other_handle"]:
+                    mark += "  [DIFFERENT HANDLE from the one searched]"
+                L.append(f"    {g['score']:>3}  {g['platform']}   {who}{mark}")
+                L.append(f"         {_who(g['sources'])}")
+                for u in g["urls"]:
+                    L.append(f"         {u}")
+            L.append("")
+
     if d["discovered"]:
-        L += ["-" * 68, f"DISCOVERED BY THE ENGINE ({len(d['discovered'])})",
-              "Nothing below was typed by the investigator.", ""]
+        L += ["-" * 68,
+              f"EVERY LEAD, AS IT WAS FOUND ({len(d['discovered'])})",
+              "The complete list, in collection order. The section above is",
+              "the same material ranked and consolidated; this one is what",
+              "the case actually recorded, lead by lead.", ""]
         for s in d["discovered"]:
             weight = s["confidence"] if s["confidence"] is not None else 100
             marca = "   [NOTED ONLY, not chased]" if s["state"] == "noted" else ""
