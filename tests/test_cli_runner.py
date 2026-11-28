@@ -36,14 +36,14 @@ class Capture(unittest.TestCase):
         self.dir = Path(tempfile.mkdtemp())
 
     def test_stdout_comes_back_as_bytes(self):
-        out, err = runner._run_cli(
+        out, err, rc = runner._run_cli(
             _src("print('hello')"), self.seed, self.dir)
         self.assertIsInstance(out, bytes)
         self.assertIn(b"hello", out)
         self.assertIsNone(err)
 
     def test_stderr_is_labelled_and_kept(self):
-        out, _ = runner._run_cli(
+        out, _, _rc = runner._run_cli(
             _src("import sys; sys.stderr.write('boom')"), self.seed, self.dir)
         self.assertIn(b"--- stderr ---", out)
         self.assertIn(b"boom", out)
@@ -54,13 +54,13 @@ class Capture(unittest.TestCase):
         emitting a byte that is not valid UTF-8 must not have it rewritten on
         the way through.
         """
-        out, _ = runner._run_cli(
+        out, _, _rc = runner._run_cli(
             _src("import sys; sys.stdout.buffer.write(b'a\\\\xffb')"),
             self.seed, self.dir)
         self.assertIn(b"\xff", out)
 
     def test_a_missing_tool_is_an_error_not_a_crash(self):
-        out, err = runner._run_cli(
+        out, err, rc = runner._run_cli(
             _src("x", name="nope").__class__(
                 "nope", "nope", ("username",), CLI, "high",
                 command="definitely-not-a-real-binary --go"),
@@ -82,7 +82,7 @@ class Ceilings(unittest.TestCase):
         everything, so the peak was whatever the tool felt like printing.
         """
         big = runner.MAX_PAYLOAD + (2 * 1024 * 1024)
-        out, _ = runner._run_cli(
+        out, _, _rc = runner._run_cli(
             _src(f"import sys; sys.stdout.write('x' * {big})"),
             self.seed, self.dir)
         self.assertLessEqual(
@@ -91,7 +91,7 @@ class Ceilings(unittest.TestCase):
         self.assertIn(b"truncated by engine", out)
 
     def test_a_flood_of_stderr_is_cut_too(self):
-        out, _ = runner._run_cli(
+        out, _, _rc = runner._run_cli(
             _src(f"import sys; sys.stderr.write('e' * {runner.MAX_STDERR * 3})"),
             self.seed, self.dir)
         self.assertLessEqual(len(out), runner.MAX_PAYLOAD + runner.MAX_STDERR + 256)
@@ -104,7 +104,7 @@ class Timeout(unittest.TestCase):
 
     def test_a_hung_tool_is_killed_and_reported(self):
         started = time.monotonic()
-        out, err = runner._run_cli(
+        out, err, rc = runner._run_cli(
             _src("import time; time.sleep(60)", timeout=2),
             self.seed, self.dir)
         elapsed = time.monotonic() - started

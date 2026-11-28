@@ -77,6 +77,19 @@ NOISE_HOSTS = frozenset({
     "dns-parking.com", "domaincontrol.com", "registrar-servers.com",
     # Google profile photos: same case as the Xbox avatars.
     "googleusercontent.com", "lh3.googleusercontent.com",
+    # The tools' OWN infrastructure. sherlock loads its site list from
+    # raw.githubusercontent.com and checks for releases against
+    # api.github.com, and it prints both URLs when either one fails. The list
+    # already held github.com, which does not help: "raw.githubusercontent.com"
+    # does not end in ".github.com". googleusercontent.com was here and its
+    # github twin was not, which reads like a line that was never typed rather
+    # than a decision.
+    #
+    # A real case queued the sherlock data file as a lead and the report
+    # presented it under "DISCOVERED BY THE ENGINE / Nothing below was typed by
+    # the investigator", at weight 45.
+    "githubusercontent.com", "raw.githubusercontent.com",
+    "pypi.org", "pythonhosted.org", "files.pythonhosted.org",
 })
 
 NOISE_LOCAL = frozenset({

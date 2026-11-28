@@ -1,0 +1,10 @@
+Update available! 0.16.0 --> 0.16.2
+https://github.com/sherlock-project/sherlock/releases/tag/v0.16.2
+[*] Checking username builderman on:
+
+[+] 9GAG: https://www.9gag.com/u/builderman
+[+] Anilist: https://anilist.co/user/builderman/
+[+] Bluesky: https://bsky.app/profile/builderman.bsky.social
+[+] Chess: https://www.chess.com/member/builderman
+[+] Docker Hub: https://hub.docker.com/u/builderman/
+[+] Duolingo: https://www.duolingo.com/profile/builderman

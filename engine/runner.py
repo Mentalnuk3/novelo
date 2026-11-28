@@ -35,6 +35,10 @@ from sources import CLI, DORKS, HTTP, Source
 TIMEOUT_CLI = 600      # sherlock and maigret take minutes
 TIMEOUT_KILL = 10      # grace between SIGTERM and SIGKILL for a process group
 
+# No exit code exists: the tool was never started, or was killed before it
+# could set one. Distinct from 0, which means it ran and succeeded.
+RC_NOT_RUN = -1
+
 # Ceiling on anything we read into memory from a tool or an endpoint. Without
 # it a single pathological response (an 80 MB JSON, a tool that loops printing)
 # becomes 80 MB of RSS per worker and an 80 MB file on disk, for a payload that
@@ -146,6 +150,51 @@ def _auth_lost(src_name: str, text: str) -> bool:
     return any(m.lower() in low for m in markers)
 
 
+# ===================================================== the network was down
+#
+# What a tool prints when it could not reach anything at all. Source-agnostic
+# on purpose: every tool here goes out over the network, and they all surface
+# the same handful of resolver and socket failures.
+#
+# Taken from a real capture, not from memory. The case that produced this fix
+# recorded `sherlock: ok` over 877 bytes that were nothing but:
+#
+#   A problem occurred while checking for an update: ... Failed to resolve
+#   'api.github.com' ([Errno -3] Temporary failure in name resolution)
+#   ERROR: Problem while attempting to access data file URL ...
+#
+# A dead VPN kill switch had blocked everything but port 22, so the tool never
+# checked a single site, and the report said `Collections: 1 (0 with errors)`
+# with a sha256 certifying it.
+NET_BROKEN = (
+    "temporary failure in name resolution",
+    "name or service not known",
+    "failed to resolve",
+    "could not resolve host",
+    "nodename nor servname provided",
+    "max retries exceeded",
+    "network is unreachable",
+    "no route to host",
+    "connection refused",
+)
+
+
+def _net_broken(text: str) -> bool:
+    """
+    Does this output show the network failing?
+
+    The answer is only ever acted on together with "and the source established
+    nothing" (see `run`). On its own it would be a bad test: a tool that checks
+    four hundred sites can legitimately report one refused connection in the
+    middle of a perfectly good run, and turning that into a failed source
+    would trade a false success for a false error.
+    """
+    if not text:
+        return False
+    low = text.lower()
+    return any(m in low for m in NET_BROKEN)
+
+
 # ======================================================= semantic emptiness
 
 # HTTP 200 with a body saying "nothing found" is not a success. The runner
@@ -196,6 +245,15 @@ EMPTY = {
     "steam_friends":  lambda d: not _dig(d, "friendslist", "friends"),
     "roblox_profile": lambda d: not _dig(d, "data"),
     "xbox_profile":   lambda d: not _dig(d, "content", "people"),
+    # sherlock runs with --print-found, so a hit is a "[+] Site: url" line and
+    # nothing else prints one. No such line means it established nothing,
+    # whatever else is in the output: a banner, an update notice, or two
+    # paragraphs of resolver failure.
+    #
+    # Measured both ways on the VM rather than assumed: a healthy run of
+    # `sherlock builderman` printed 96 of these lines and zero network errors;
+    # the same run with the network cut printed none and exited 1.
+    "sherlock":       lambda d: "[+]" not in (d if isinstance(d, str) else ""),
 }
 
 
@@ -329,19 +387,34 @@ def _kill_tree(p: subprocess.Popen) -> None:
         pass                        # unkillable: let the caller report it
 
 
-def _run_cli(src: Source, seed: Seed, case_dir: Path) -> tuple[bytes, str | None]:
-    """No shell. The seed value is never interpreted by a shell."""
+def _run_cli(src: Source, seed: Seed,
+             case_dir: Path) -> tuple[bytes, str | None, int]:
+    """
+    No shell. The seed value is never interpreted by a shell.
+
+    Returns the payload, a fatal error, and the EXIT CODE. The exit code used
+    to be read here and thrown away, which left the caller with no way to tell
+    a tool that answered from a tool that could not run. That is how a sherlock
+    whose DNS was dead got recorded as `ok`: it printed two error lines, the
+    payload was not empty, and non-empty payload was the whole test.
+
+    It is returned rather than judged here on purpose. `rc != 0` does NOT mean
+    failure on its own, and measuring that was what stopped this fix from
+    becoming a worse bug: `whois` on a domain that does not exist exits 1 while
+    printing a perfectly good 2.2 kB "No match" answer. Only the caller knows
+    whether the source also established nothing, and it takes both.
+    """
     outdir = str(case_dir / "tools")
     (case_dir / "tools").mkdir(parents=True, exist_ok=True)
     argv = [tok.replace("{value}", seed.value).replace("{outdir}", outdir)
             for tok in shlex.split(src.command or "")]
     if not argv:
-        return b"", "empty command"
+        return b"", "empty command", RC_NOT_RUN
 
     path = _resolve(argv[0])
     if path is None:
         return b"", (f"tool missing: {argv[0]} "
-                    f"(looked in {DIR_VENV_BIN} and on PATH)")
+                     f"(looked in {DIR_VENV_BIN} and on PATH)"), RC_NOT_RUN
     argv[0] = path
     # A script belonging to the engine, referenced without a path: make it
     # absolute, otherwise it only works when the cwd happens to be the engine
@@ -369,7 +442,7 @@ def _run_cli(src: Source, seed: Seed, case_dir: Path) -> tuple[bytes, str | None
                 start_new_session=True,
                 preexec_fn=_limit_child if _limit_child else None)
         except FileNotFoundError:
-            return b"", f"tool not executable: {argv[0]}"
+            return b"", f"tool not executable: {argv[0]}", RC_NOT_RUN
 
         try:
             p.wait(timeout=limit)
@@ -388,11 +461,11 @@ def _run_cli(src: Source, seed: Seed, case_dir: Path) -> tuple[bytes, str | None
     if len(payload) > MAX_PAYLOAD:
         payload = payload[:MAX_PAYLOAD] + b"\n--- truncated by engine ---\n"
 
+    rc = p.returncode if p.returncode is not None else RC_NOT_RUN
     if killed:
-        return payload, f"exceeded {limit}s (process group killed)"
-    rc = p.returncode
+        return payload, f"exceeded {limit}s (process group killed)", rc
     return payload, (None if rc == 0 or payload.strip()
-                     else f"empty output (rc={rc})")
+                     else f"empty output (rc={rc})"), rc
 
 
 def _run_http(src: Source, seed: Seed, env: dict
@@ -557,7 +630,7 @@ def run(src: Source, seed: Seed, case_dir: Path, env: dict) -> Result:
 
     # --------------------------------------------------------------- cli
     if src.kind == CLI:
-        wire, err = _run_cli(src, seed, case_dir)
+        wire, err, rc = _run_cli(src, seed, case_dir)
         if err and not wire:
             return Result(status="error", finished_at=_now(), error=err, **base)
         # "wire+stderr", not "wire": the payload is stdout and stderr joined
@@ -589,6 +662,32 @@ def run(src: Source, seed: Seed, case_dir: Path, env: dict) -> Result:
                     state = "empty"
             except Exception:
                 pass          # shape changed: do not invent emptiness
+
+        # "Found nothing" and "never ran" are not the same answer, and until
+        # now they produced the same row.
+        #
+        # The test needs BOTH halves. A non-zero exit on its own is not a
+        # failure: `whois` on a domain that does not exist exits 1 and prints
+        # a correct answer, so trusting rc alone would have turned every
+        # NXDOMAIN into an error. A network marker on its own is not a failure
+        # either: a tool checking hundreds of sites can report one refused
+        # connection mid-run. Together they are unambiguous, because a source
+        # that established nothing AND could not reach the network did not
+        # establish that there is nothing there. It established nothing at all.
+        #
+        # This is also what keeps the junk out of the queue: extract() refuses
+        # to run on anything whose status is not ok, so a result that lands
+        # here can no longer have its own error text mined for leads. The case
+        # that prompted this had sherlock's resolver failure in the report
+        # under "DISCOVERED BY THE ENGINE".
+        if state == "empty" and (rc != 0 or _net_broken(blob)):
+            return Result(
+                status="error", finished_at=_now(), raw_path=rel,
+                sha256=digest, truncated=truncated, provenance=prov,
+                error=err or (f"{src.name} established nothing and its output "
+                              f"shows the network failing (rc={rc}); this does "
+                              f"not count as 'found nothing'"),
+                **base)
 
         return Result(status=state,
                       finished_at=_now(), raw_path=rel, sha256=digest,
