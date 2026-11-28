@@ -32,6 +32,13 @@ import report              # noqa: E402
 import seeds               # noqa: E402
 import sources             # noqa: E402
 
+# The `ot` wrapper sources ~/.novelo-env before calling this, and for a long
+# time it was the only thing that did. Running cli.py directly, which the
+# usage text allows, then reported every keyed source as missing its key
+# while the key sat on disk. Loading here makes the entry points agree; an
+# already exported variable still wins.
+sources.load_env_file()
+
 ROOT = Path(os.environ.get("NOVELO_CASES", Path(__file__).parent.parent / "cases"))
 W = 58
 

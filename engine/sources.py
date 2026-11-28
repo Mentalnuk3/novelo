@@ -540,6 +540,59 @@ def applicable(kind: str, value: str) -> list[Source]:
             if not s.value_pattern or _re.match(s.value_pattern, value)]
 
 
+ENV_FILE_DEFAULT = "~/.novelo-env"
+
+
+def load_env_file(path: str | None = None, env: dict | None = None) -> list[str]:
+    """
+    Read the keys apikey.sh wrote, into the environment. Returns the NAMES
+    loaded, never the values.
+
+    Until this existed, only the `ot` shell wrapper sourced ~/.novelo-env, so
+    the keys reached Python purely by inheritance. Anything that started a
+    worker another way got none of them: the case then recorded every keyed
+    source as "skipped, missing environment variable STEAM_API_KEY" with the
+    key sitting on disk the whole time. The report was honest about what
+    happened and pointed at the wrong cause, which sent the reader off to
+    create a key they already had.
+
+    An existing variable always wins. Someone who exported a key for one run
+    means it for that run, and a file read later must not quietly replace it.
+    """
+    import os
+
+    target = env if env is not None else os.environ
+    p = os.path.expanduser(path or os.environ.get("NOVELO_ENV")
+                           or ENV_FILE_DEFAULT)
+    loaded: list[str] = []
+    try:
+        with open(p, encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return loaded          # no file is the normal case, not an error
+
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:]
+        name, sep, value = line.partition("=")
+        name, value = name.strip(), value.strip()
+        if not sep or not name or not value:
+            continue
+        # Shell quoting: apikey.sh writes bare values, but a hand-edited file
+        # is the likely one to go wrong, and a key carrying a stray quote
+        # fails authentication in a way that looks like a revoked key.
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if target.get(name):
+            continue
+        target[name] = value
+        loaded.append(name)
+    return loaded
+
+
 def missing_keys(srcs: list[Source], env: dict) -> list[str]:
     """API keys these sources need and do not have."""
     return sorted({s.needs_key for s in srcs

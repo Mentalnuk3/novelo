@@ -22,8 +22,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import store as db        # noqa: E402
 import report             # noqa: E402
+import sources            # noqa: E402
+import store as db        # noqa: E402
+
+# The keys apikey.sh stored. Only the `ot` shell wrapper used to source them,
+# so a worker started any other way skipped every keyed source and blamed a
+# missing key that was on disk all along. Names are logged, never values.
+_KEYS_LOADED = sources.load_env_file()
 
 ROOT = Path(os.environ.get("NOVELO_CASES",
                            Path(__file__).resolve().parent.parent / "cases"))
@@ -43,6 +49,12 @@ def main(cid: str) -> int:
         # flush every line: whoever is tailing the log needs to see it now,
         # not when the buffer happens to fill
         print(msg, flush=True)
+
+    if _KEYS_LOADED:
+        # Names only. Printing a key into a log file that gets tailed over a
+        # dropped 4G link, and copied into a case folder, is how a key ends
+        # up somewhere nobody remembers putting it.
+        say(f"keys loaded from the env file: {', '.join(_KEYS_LOADED)}")
 
     try:
         db.work_case(st, cid, os.environ, on_event=say)

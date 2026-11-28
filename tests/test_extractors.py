@@ -215,17 +215,7 @@ class KnownShapes(unittest.TestCase):
 # into tests/fixtures/<source>__<scenario>.json, delete the line.
 #
 # Nothing new goes in here. A source added without a fixture fails the build.
-WITHOUT_FIXTURES_YET = {
-    # All four are gated on a key this project does not hold. steam_* needs
-    # STEAM_API_KEY and xbox_profile needs an OpenXBL key; without one the
-    # endpoint returns an authorisation error, and an auth error captured as
-    # a fixture would pin the shape of the refusal, not the shape of a
-    # response. Run `engine/apikey.sh steam|xbox` and capture then.
-    "steam_friends",
-    "steam_resolve",
-    "steam_summary",
-    "xbox_profile",
-}
+WITHOUT_FIXTURES_YET: set[str] = set()
 
 # Sources whose NEGATIVE path is captured and whose POSITIVE path is not.
 #
@@ -243,6 +233,12 @@ WITHOUT_FIXTURES_YET = {
 # xbox_profile shipped broken.
 POSITIVE_PATH_UNCONFIRMED = {
     "roblox_history",
+    # The friend list of the account used for the capture is private, which
+    # the API answers with 401 and a body of `{}`. That is a real scenario
+    # and worth pinning, but it carries no shape: the structure of a
+    # POPULATED list is still unseen. The extractor walks
+    # response.friendslist.friends, and nothing here proves those keys.
+    "steam_friends",
 }
 
 
@@ -493,6 +489,102 @@ class RealCaptures(unittest.TestCase):
                     self.assertNotIn("icann.org", value)
                     self.assertNotIn("cert.br", value)
                     self.assertNotIn("registro.br", value)
+
+    # ----------------------------------------------------------------- steam
+
+    def test_steam_resolve_yields_the_numeric_id(self):
+        out = chain.EXTRACTORS["steam_resolve"](
+            self._load("steam_resolve__found.json"),
+            Seed.make("steam", "alvoexemplo"))
+        self.assertEqual([("steam", "76561197960000000")], out)
+
+    def test_steam_resolve_on_an_unknown_vanity_yields_nothing(self):
+        """
+        Steam answers HTTP 200 with `success: 42` and no steamid. An
+        extractor keying on the status code alone would read that as a hit
+        and then seed nothing, or worse, seed the message.
+        """
+        data = self._load("steam_resolve__no_such_vanity.json")
+        self.assertEqual(42, data["response"]["success"])
+        self.assertEqual([], chain.EXTRACTORS["steam_resolve"](
+            data, Seed.make("steam", "alvoexemplo")))
+
+    def test_steam_summary_yields_the_persona_and_the_vanity_handle(self):
+        """
+        Two handles out of one record: the display name, and the one inside
+        profileurl, which is the stable vanity handle and frequently differs
+        from what the person currently calls themselves.
+        """
+        out = chain.EXTRACTORS["steam_summary"](
+            self._load("steam_summary__found.json"),
+            Seed.make("steam", "76561197960000000"))
+        values = [v for _, v in out]
+        self.assertIn("AlvoExemplo", values)
+        self.assertIn("alvoexemplo", values)
+
+    def test_steam_summary_copes_with_realname_being_absent(self):
+        """
+        The live response has no `realname` key at all, not an empty one.
+        The extractor reads it, so the fixture pins that absence: a change
+        to `player["realname"]` would raise KeyError on every real profile.
+        """
+        player = self._load("steam_summary__found.json")["response"]["players"][0]
+        self.assertNotIn("realname", player)
+        self.assertTrue(chain.EXTRACTORS["steam_summary"](
+            self._load("steam_summary__found.json"),
+            Seed.make("steam", "76561197960000000")))
+
+    def test_steam_friends_on_a_private_list_yields_nothing(self):
+        """The API answers 401 with `{}`. Not an answer, and not a crash."""
+        self.assertEqual([], chain.EXTRACTORS["steam_friends"](
+            self._load("steam_friends__private.json"),
+            Seed.make("steam", "76561197960000000")))
+
+    # ------------------------------------------------------------------ xbox
+
+    def test_xbox_yields_only_the_exact_match(self):
+        """
+        THE ONE THIS FIXTURE EXISTS FOR.
+
+        The Xbox search is fuzzy: one gamertag came back as FIFTEEN people,
+        one of them the subject and fourteen strangers with similar names.
+        Extracting all of them would fill a case with bystanders wearing the
+        shape of findings. The extractor's docstring has claimed this since
+        it was written and nothing tested it until now.
+        """
+        data = self._load("xbox_profile__found.json")
+        self.assertEqual(15, len(data["content"]["people"]))
+        out = chain.EXTRACTORS["xbox_profile"](
+            data, Seed.make("xbox", "AlvoExemplo"))
+        values = [v for _, v in out]
+        self.assertIn("AlvoExemplo", values)
+        for v in values:
+            self.assertNotIn("AlvoExemplo7", v,
+                             "a fuzzy-match stranger leaked out as a finding")
+
+    def test_xbox_reads_people_nested_under_content(self):
+        """
+        The field sits one level deeper than the documentation implied, and
+        an earlier extractor looked at the top level, came back empty, and
+        reported success. The nesting is pinned here so it cannot regress
+        quietly.
+        """
+        data = self._load("xbox_profile__found.json")
+        self.assertIn("people", data["content"])
+        self.assertNotIn("people", {k: v for k, v in data.items()
+                                    if k != "content"})
+
+    def test_xbox_mines_the_bio_of_the_right_person_only(self):
+        out = chain.EXTRACTORS["xbox_profile"](
+            self._load("xbox_profile__found.json"),
+            Seed.make("xbox", "AlvoExemplo"))
+        self.assertIn(("email", "alvo@exemplo.invalid"), out)
+
+    def test_xbox_on_a_gamertag_nobody_matches_yields_nothing(self):
+        """Fifteen near misses and no exact match is not fourteen findings."""
+        self.assertEqual([], chain.EXTRACTORS["xbox_profile"](
+            self._load("xbox_profile__found.json"),
+            Seed.make("xbox", "NinguemComEsseNome")))
 
     def test_a_fixture_naming_a_person_declares_itself_sanitised(self):
         """

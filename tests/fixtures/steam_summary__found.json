@@ -1,0 +1,18 @@
+{
+  "response": {
+    "players": [
+      {
+        "steamid": "76561197960000000",
+        "communityvisibilitystate": 2,
+        "profilestate": 1,
+        "personaname": "AlvoExemplo",
+        "profileurl": "https://steamcommunity.com/id/alvoexemplo/",
+        "avatar": "https://avatars.example.invalid/0000.jpg",
+        "avatarmedium": "https://avatars.example.invalid/0000.jpg",
+        "avatarfull": "https://avatars.example.invalid/0000.jpg",
+        "avatarhash": "0000000000000000000000000000000000000000",
+        "personastate": 0
+      }
+    ]
+  }
+}
